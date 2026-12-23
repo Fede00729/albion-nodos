@@ -1,0 +1,19 @@
+# Everything personal: databases, game notes, prompts and machine settings
+private/
+
+# In case any of that ends up outside private/
+*.db
+*.db.bak*
+.env
+# Page exports contain the members' emails
+albion-nodos-*.json
+
+# Generated files
+__pycache__/
+.pytest_cache/
+.venv/
+node_modules/
+screenshot_*.png
+.DS_Store
+# Written by a VS Code extension, with paths from this machine
+.vscode/mcp.json

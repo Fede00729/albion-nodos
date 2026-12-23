@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#12161c">
+<title>Albion nodos</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #12161c; --panel: #1b2129; --panel2: #232b35; --border: #2f3a47;
+    --text: #e7ecf2; --muted: #93a1b1; --accent: #e0a73c; --ok: #4fb286; --bad: #d0604d;
+    --e0: #8a8f96; --e1: #3fa45b; --e2: #3d7fd6; --e3: #9b59d0; --e4: #e0c13c;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { padding-bottom: calc(72px + env(safe-area-inset-bottom)); }
+  header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--border);
+    padding: 10px 14px; display: flex; gap: 10px; align-items: center; }
+  header h1 { font-size: 17px; margin: 0; flex: 1; letter-spacing: .2px; }
+  header .who { color: var(--muted); font-size: 13px; }
+  main { padding: 12px 14px; max-width: 720px; margin: 0 auto; }
+  nav { position: fixed; bottom: 0; left: 0; right: 0; display: grid; grid-template-columns: repeat(4, 1fr);
+    background: var(--panel); border-top: 1px solid var(--border); padding-bottom: env(safe-area-inset-bottom); z-index: 5; }
+  nav button { background: none; border: 0; color: var(--muted); padding: 12px 0 14px; font-size: 14px; font-weight: 600; }
+  nav button[aria-current="true"] { color: var(--accent); box-shadow: inset 0 3px 0 var(--accent); }
+  .banner { background: #2b2414; border: 1px solid #5b4720; color: #f1d9a6; padding: 8px 12px; border-radius: var(--radius);
+    font-size: 14px; margin-bottom: 12px; display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 12px; }
+  .card h2 { font-size: 15px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .6px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row > * { flex: 0 0 auto; }
+  .grow { flex: 1 1 140px !important; min-width: 0; }
+  select, input { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; font-size: 16px; min-height: 44px; }
+  button { font: inherit; cursor: pointer; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; min-height: 44px; font-weight: 600; }
+  .btn:active { transform: scale(.97); }
+  .btn.primary { background: var(--accent); color: #1d1606; border-color: var(--accent); }
+  .btn.danger { color: var(--bad); }
+  .btn.small { min-height: 36px; padding: 6px 10px; font-size: 14px; }
+  .chips { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 8px; }
+  .chip { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 999px;
+    padding: 6px 12px; white-space: nowrap; font-size: 14px; }
+  .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .node { border-top: 1px solid var(--border); padding: 10px 0; }
+  .node:first-of-type { border-top: 0; }
+  .node .head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+  .node .name { font-weight: 700; font-size: 17px; }
+  .node .meta { color: var(--muted); font-size: 13px; flex: 1; }
+  .p { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 15px; padding: 2px 8px; border-radius: 8px; }
+  .p.high { background: #173a2a; color: #7fe0b0; } .p.medium { background: #3a3117; color: #f0cf7a; } .p.low { background: #2a2f36; color: var(--muted); }
+  .buttons { display: grid; gap: 6px; }
+  .buttons.enc { grid-template-columns: repeat(5, 1fr) 1.3fr 1.3fr; }
+  .buttons.mammoth { grid-template-columns: 1fr 1.3fr 1fr 1fr; }
+  .buttons button { min-height: 48px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel2);
+    color: var(--text); font-weight: 700; font-size: 15px; padding: 0 4px; }
+  .e0 { color: var(--e0) !important; } .e1 { color: var(--e1) !important; } .e2 { color: var(--e2) !important; }
+  .e3 { color: var(--e3) !important; } .e4 { color: var(--e4) !important; }
+  .calf { background: #3b2d0f !important; border-color: #7a5d1d !important; color: #ffd774 !important; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .large { font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .kpi { background: var(--panel2); border-radius: 10px; padding: 10px; }
+  .kpi .v { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .kpi .l { color: var(--muted); font-size: 12px; }
+  ol.route { padding-left: 22px; margin: 6px 0; } ol.route li { margin: 8px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td, th { text-align: left; padding: 6px 4px; border-top: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  #toast { position: fixed; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+    background: #0d1014; border: 1px solid var(--border); padding: 10px 16px; border-radius: 999px; font-weight: 600;
+    opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10; max-width: 92vw; text-align: center; }
+  #toast.show { opacity: 1; }
+  .center { max-width: 420px; margin: 12vh auto 0; text-align: center; }
+  .hidden { display: none !important; }
+  label.check { display: flex; gap: 8px; align-items: center; }
+  label.check input { min-height: auto; width: 20px; height: 20px; }
+  details summary { cursor: pointer; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Albion nodos</h1>
+  <span class="who" id="who"></span>
+  <button class="btn small" id="btn-session"></button>
+</header>
+<main id="app"><p class="muted">Cargando…</p></main>
+<nav id="tabs" class="hidden">
+  <button data-tab="nodes">Nodos</button>
+  <button data-tab="mammoths">Mamuts</button>
+  <button data-tab="route">Ruta</button>
+  <button data-tab="data">Datos</button>
+</nav>
+<div id="toast" role="status" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

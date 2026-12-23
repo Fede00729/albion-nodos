@@ -1,0 +1,112 @@
+import datetime as dt
+
+import pytest
+
+import model as m
+from conftest import T0, row
+
+
+def test_interval_with_empty_sightings_in_between():
+    rows = [row(1, 0, "harvested", 1), row(1, 10, "empty"), row(1, 20, "empty"),
+             row(1, 35, "full", 2)]
+    (iv,) = m.respawn_intervals(rows)
+    assert (iv["lo"], iv["hi"], iv["enc"]) == (20, 35, 2)
+
+
+def test_harvests_chain_cycles():
+    rows = [row(1, 0, "harvested"), row(1, 40, "harvested"), row(1, 75, "harvested")]
+    ivs = m.respawn_intervals(rows)
+    assert [(i["lo"], i["hi"]) for i in ivs] == [(0, 40), (0, 35)]
+
+
+def test_ignores_cycles_not_started_by_a_harvest():
+    rows = [row(1, 0, "full"), row(1, 10, "empty"), row(1, 50, "full")]
+    assert m.respawn_intervals(rows) == []
+
+
+def test_cycles_do_not_mix_across_nodes():
+    rows = [row(1, 0, "harvested"), row(2, 30, "full")]
+    assert m.respawn_intervals(rows) == []
+
+
+def cycles(his, resource="wood", tier=6):
+    return [dict(resource=resource, tier=tier, color="red", lo=0, hi=h, enc=0) for h in his]
+
+
+def test_robust_ignores_long_cycles():
+    res = m.summarize_respawn(cycles([30, 31, 33, 35, 400, 900]))
+    (lo, hi), source = m.estimate(res, "wood", 6, "robust")
+    assert source == "own"
+    assert 27 <= lo < 30 <= hi <= 34
+
+
+def test_fallback_to_tier_and_global():
+    res = m.summarize_respawn(cycles([30, 31, 32], "wood", 6) + cycles([50], "fiber", 6)
+                            + cycles([60, 61, 62], "stone", 7))
+    assert m.estimate(res, "fiber", 6)[1] == "tier"
+    assert m.estimate(res, "hide", 8)[1] == "global"
+    assert m.estimate(m.summarize_respawn([]), "wood", 6) == (None, "no data")
+
+
+def test_current_state():
+    assert m.current_state([]) is None
+    assert m.current_state([row(1, 0, "full")])[0] == "full"
+    e = m.current_state([row(1, 0, "harvested"), row(1, 10, "empty")])
+    assert e[0] == "empty" and e[2] is True and e[1] == T0
+    e = m.current_state([row(1, 0, "full"), row(1, 10, "empty"), row(1, 20, "empty")])
+    assert e[2] is False and e[1] == T0 + dt.timedelta(minutes=10)
+
+
+def test_prob_full_is_monotonic_and_bounded():
+    state = ("empty", T0, True)
+    ps = [m.prob_full(state, (20, 40), T0 + dt.timedelta(minutes=x)) for x in range(0, 80, 5)]
+    assert ps == sorted(ps)
+    assert ps[0] == m.P_MIN and ps[-1] == m.P_MAX
+    assert m.prob_full(state, (20, 40), T0 + dt.timedelta(minutes=90), p_max=0.6) == 0.6
+    assert m.prob_full(None, None, T0) == m.P_NO_DATA
+
+
+def test_p_max_learns_competition():
+    rows = []
+    # 30 return visits past the window: 12 full -> 40%
+    for i in range(30):
+        rows += [row(i, 0, "harvested", color="black"),
+                  row(i, 100, "harvested" if i < 12 else "empty", color="black")]
+    res = m.summarize_respawn(cycles([30, 31, 32]))
+    pmax = m.p_max_by_color(rows, res)
+    assert pmax[("node", "black")] == pytest.approx(0.4)
+    assert pmax[("node", "yellow")] == m.P_MAX  # no data, default value
+
+
+def test_robust_withstands_contaminated_empties():
+    # Real R ~30. Two cycles with a late 'empty' (another player harvested it after it
+    # respawned): the 'interval' median shifts, consistency does not.
+    ivs = [dict(resource="wood", tier=6, color="red", lo=lo, hi=hi, enc=0)
+           for lo, hi in [(25, 31), (28, 33), (26, 30), (29, 36), (80, 95), (70, 88)]]
+    res = m.summarize_respawn(ivs)
+    (lo, hi), _ = m.estimate(res, "wood", 6, "robust")
+    assert 27 <= (lo + hi) / 2 <= 33
+    (lo_i, hi_i), _ = m.estimate(res, "wood", 6, "interval")
+    assert lo_i > 27  # the median of the lower bounds was already dragged
+
+
+def test_mammoth_does_not_mix_with_nodes_and_uses_prior_window():
+    # many T8 node cycles of ~40 min: the T8 mammoth must NOT inherit them
+    ivs = [dict(resource="wood", tier=8, color="black", lo=38, hi=41, enc=0) for _ in range(5)]
+    res = m.summarize_respawn(ivs)
+    assert m.estimate(res, "mammoth", 8) == (m.PRIOR_WINDOW["mammoth"], "prior")
+    ivs += [dict(resource="mammoth", tier=8, color="black", lo=lo, hi=hi, enc=0)
+            for lo, hi in [(8, 16), (10, 19), (12, 15), (9, 21)]]
+    (lo, hi), source = m.estimate(m.summarize_respawn(ivs), "mammoth", 8)
+    assert source == "own" and hi - lo > 10   # wide window: variable respawn
+
+
+def test_calf_rate_and_kills_needed():
+    assert m.calf_rate(0, 0) is None
+    p, lo, hi = m.calf_rate(200, 2)
+    assert p == 0.01 and lo < 0.01 < hi
+    p, lo, hi = m.calf_rate(100, 0)
+    assert p == 0 and hi <= 0.03                   # rule of 3
+    assert m.kills_needed(0.01, 0.5) == 69         # 1 - 0.99^69 ≈ 50%
+    assert m.kills_needed(0.01, 0.9) == 230
+    assert m.kills_needed(0) is None
