@@ -1,5 +1,7 @@
 # albion-nodos
 
+[![Tests](https://github.com/Fede00729/albion-nodos/actions/workflows/tests.yml/badge.svg)](https://github.com/Fede00729/albion-nodos/actions/workflows/tests.yml)
+
 A smart notebook for gathering in Albion Online: you log by hand what you see, and the tool
 estimates respawn times, hot zones, which nodes are back and the best route for the time you
 have. It does not read the game in any way.
