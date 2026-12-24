@@ -15,11 +15,11 @@ const probs = {};
 for (const [zone, ns] of ctx.nodes) for (const n of ctx.details(zone)) probs[n.id] = n.p;
 const plan = M.planRoute(ctx, network, d.start, 60, { roundTrip: true });
 const ctxc = new M.Context(d, now, M.DEFAULT_METHOD, "hunt");
-const circ = M.circuit(ctxc, network, d.hunt_start, 90);
+const circuits = Object.fromEntries(d.zones.map((z) => [z.name, M.circuit(ctxc, network, z.name, 90)]));
 const kills = rows.filter((r) => r.resource === "mammoth" && r.state === "harvested");
 console.log(JSON.stringify({
   windows, pmax, probs,
   plan: { value: plan.value, min: plan.min, zones: plan.stops.map((p) => p[0]) },
-  circuit: { zones: circ.zones, lap: circ.lap, kills_per_h: circ.kills_per_h },
+  circuits,
   rate: M.calfRate(kills.length, kills.reduce((s, r) => s + (r.calf || 0), 0)),
 }));

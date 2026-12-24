@@ -20,6 +20,7 @@ export const MINUTES_PER_NODE = 1.5;
 export const HUNT_ZONE_BASE_MINUTES = 1.5;
 export const MINUTES_PER_KILL = 3.0;
 export const DEFAULT_EXPLORATION_VALUE = 1.0;
+export const TIE = 1e-9;
 
 const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
 const median = (xs) => {
@@ -331,6 +332,7 @@ export function circuit(ctx, network, start, maxLap = 90, { k = 7 } = {}) {
   cands.sort((a, b) => key.get(b) - key.get(a));
   cands = cands.slice(0, k);
   const best = { kills_per_h: 0, zones: [], lap: 0, kills_per_lap: 0 };
+  let bestDelay = Infinity;
   const evaluate = (zones) => {
     let travel = 0, current = start;
     for (const z of zones) { travel += dist[current][z]; current = z; }
@@ -344,12 +346,29 @@ export function circuit(ctx, network, start, maxLap = 90, { k = 7 } = {}) {
     }
     return [lap, kills];
   };
+  /** Average minute of the lap at which its mammoths are killed. */
+  const killDelay = (zones, lap) => {
+    let t = 0, current = start, weighted = 0, total = 0;
+    for (const z of zones) {
+      const kills = ctx.steadyStateKills(z, lap);
+      t += dist[current][z] + HUNT_ZONE_BASE_MINUTES + MINUTES_PER_KILL * kills;
+      weighted += t * kills; total += kills; current = z;
+    }
+    return weighted / total;
+  };
   const zones = [];
   const dfs = (current, travel, remaining) => {
     if (zones.length) {
       const [lap, kills] = evaluate(zones);
-      if (lap <= maxLap && (kills * 60) / lap > best.kills_per_h + 1e-9) {
-        Object.assign(best, { kills_per_h: (kills * 60) / lap, zones: [...zones], lap, kills_per_lap: kills });
+      const gain = (kills * 60) / lap - best.kills_per_h;
+      if (lap <= maxLap && kills > 0 && gain > -TIE) {
+        // A lap and its reverse tie: prefer the one that reaches the mammoths sooner,
+        // because sessions usually end in the middle of a lap.
+        const delay = killDelay(zones, lap);
+        if (gain > TIE || delay < bestDelay - TIE) {
+          Object.assign(best, { kills_per_h: (kills * 60) / lap, zones: [...zones], lap, kills_per_lap: kills });
+          bestDelay = delay;
+        }
       }
     }
     for (const z of [...remaining].sort()) {

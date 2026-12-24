@@ -30,7 +30,7 @@ def case(tmp_path_factory):
     rows = m.load_observations(con)
     now = max(m.parse_ts(r["ts"]) for r in rows) + dt.timedelta(minutes=7)
     data = {
-        "now": m.iso(now), "start": world.zones[0][0], "hunt_start": hunt_start,
+        "now": m.iso(now), "start": world.zones[0][0],
         "zones": [dict(r) for r in con.execute("SELECT name, tier, color FROM zones ORDER BY rowid")],
         "connections": [dict(r) for r in con.execute("SELECT * FROM connections ORDER BY rowid")],
         "nodes": [dict(r) for r in con.execute("SELECT id, zone, label, resource, tier FROM nodes ORDER BY id")],
@@ -71,9 +71,10 @@ def test_route_and_circuit(case):
     plan = routes.plan_route(con, data["start"], 60, now=now, round_trip=True)
     assert [p[0] for p in plan["stops"]] == js["plan"]["zones"]
     assert plan["value"] == pytest.approx(js["plan"]["value"])
-    c = routes.circuit(con, data["hunt_start"], 90, now=now)
-    assert c["zones"] == js["circuit"]["zones"] and c["zones"]
-    assert c["kills_per_h"] == pytest.approx(js["circuit"]["kills_per_h"])
+    for z in data["zones"]:  # from every zone, so that ties between laps are covered too
+        c, jc = routes.circuit(con, z["name"], 90, now=now), js["circuits"][z["name"]]
+        assert c["zones"] == jc["zones"] and c["zones"]
+        assert c["kills_per_h"] == pytest.approx(jc["kills_per_h"]) and c["lap"] == pytest.approx(jc["lap"])
 
 
 def test_calf_rate(case):

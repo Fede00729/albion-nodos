@@ -86,3 +86,11 @@ def test_hunt_circuit(con):
     short = routes.circuit(con, "A", 20, now=T0 + dt.timedelta(minutes=60))
     assert short["zones"] == ["B"]                                    # C (20 min there and back) does not fit
     assert routes.circuit(con, "A", 5, now=T0)["zones"] == []
+
+
+def test_circuit_goes_first_where_there_are_more_mammoths(con):
+    # A lap and its reverse kill the same per lap; "Many" comes later in the alphabet on purpose
+    populate(con, [("Base", 8, "red"), ("Few", 8, "red"), ("Many", 8, "red")],
+             [("Base", "Few", 4), ("Few", "Many", 4), ("Base", "Many", 4)],
+             [("Few", "f1", "mammoth", 8), *[("Many", f"m{i}", "mammoth", 8) for i in range(4)]])
+    assert routes.circuit(con, "Base", 90, now=T0)["zones"] == ["Many", "Few"]

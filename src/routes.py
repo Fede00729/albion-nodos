@@ -34,6 +34,7 @@ MINUTES_PER_NODE = 1.5        # minutes per harvested node (approach + harvest)
 HUNT_ZONE_BASE_MINUTES = 1.5  # minutes to check the mammoth spots of a zone
 MINUTES_PER_KILL = 3.0        # minutes per mammoth killed (fight + skinning); measure and adjust
 DEFAULT_EXPLORATION_VALUE = 1.0
+TIE = 1e-9                    # smaller differences between circuits are rounding noise
 INF = float("inf")
 
 
@@ -191,6 +192,7 @@ def circuit(con, start, max_lap=60, now=None, k=7, method=m.DEFAULT_METHOD, ctx=
     cands.sort(key=lambda z: len(ctx.nodes[z]) / (dist[start][z] + dist[z][start] + 1), reverse=True)
     cands = cands[:k]
     best = {"kills_per_h": 0.0, "zones": [], "lap": 0.0, "kills_per_lap": 0.0}
+    best_delay = INF
 
     def evaluate(zones):
         travel, current = 0.0, start
@@ -207,12 +209,28 @@ def circuit(con, start, max_lap=60, now=None, k=7, method=m.DEFAULT_METHOD, ctx=
             lap = new_lap
         return lap, kills
 
+    def kill_delay(zones, lap):
+        """Average minute of the lap at which its mammoths are killed."""
+        t, current, weighted, total = 0.0, start, 0.0, 0.0
+        for z in zones:
+            kills = ctx.steady_state_kills(z, lap)
+            t += dist[current][z] + HUNT_ZONE_BASE_MINUTES + MINUTES_PER_KILL * kills
+            weighted, total, current = weighted + t * kills, total + kills, z
+        return weighted / total
+
     def dfs(current, travel, zones, remaining):
+        nonlocal best_delay
         if zones:
             lap, kills = evaluate(zones)
-            if lap <= max_lap and kills * 60 / lap > best["kills_per_h"] + 1e-9:
-                best.update(kills_per_h=kills * 60 / lap, zones=list(zones), lap=lap,
-                             kills_per_lap=kills)
+            gain = kills * 60 / lap - best["kills_per_h"]
+            if lap <= max_lap and kills > 0 and gain > -TIE:
+                # A lap and its reverse tie: prefer the one that reaches the mammoths sooner,
+                # because sessions usually end in the middle of a lap.
+                delay = kill_delay(zones, lap)
+                if gain > TIE or delay < best_delay - TIE:
+                    best.update(kills_per_h=kills * 60 / lap, zones=list(zones), lap=lap,
+                                kills_per_lap=kills)
+                    best_delay = delay
         for z in sorted(remaining):
             v = travel + dist[current][z]
             if v + dist[z][start] > max_lap:
