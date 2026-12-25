@@ -28,7 +28,7 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|blue|yellow|red|black|full|
   await p.clock.install(); // to move the clock forward and test the once-a-minute redraw
   p.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   p.on('pageerror', e => errors.push(String(e)));
-  await p.goto('http://localhost:8765/index.html');
+  await p.goto('http://localhost:8765/index.html?demo');
   await p.waitForSelector('.node', { timeout: 10000 });
   await checkSpanish('nodes');
   await p.screenshot({ path: 'screenshot_1_nodes.png' });
