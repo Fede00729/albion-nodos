@@ -541,13 +541,14 @@ function mammothsView() {
 }
 
 // ------------------------------------------------------------------ Route inside a map (sweep.js)
-const TIMES = [10, 20, 30, 45], NEXT_MINUTES = 10, SPARE_MINUTES = 3;
+const TIMES = [5, 10, 20, 30, 45], NEXT_MINUTES = 10, SPARE_MINUTES = 3;
 const goalOf = () => ({ mode: "gathering", skip: [], tier: null, herd: false, enchanted: false, minutes: 20, end: "", ...readJson("sweep") });
 /** Position of the S.A.F.E. Portal you came through, while it lasts: {zone, x, z, at}. */
 function openPortal() {
   const t = readJson("portal");
   return t && Date.now() - t.at < S.PORTAL_MINUTES * 60000 ? t : null;
 }
+const markPortal = (here) => writePref("portal", JSON.stringify({ zone: ui.zone, x: here.x, z: here.z, at: Date.now() }));
 const portalMinutes = (t) => S.PORTAL_MINUTES - (Date.now() - t.at) / 60000;
 /** Minutes to ride back to the portal from a point; null if there is no way. */
 function wayBack(portal, zone, at) {
@@ -654,7 +655,9 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
   const at = [here.x, here.z], hunt = goal.mode === "hunt", key = sweepKey(zone, goal, here, portal);
   const minutes = Math.min(goal.minutes, timeLeft(portal, zone, at));
   if (minutes < 1) { ui.path = null; view.draw(); return result.replaceChildren(h("p", { class: "warn" }, "Ya casi no queda tiempo: volvé al portal ahora.")); }
-  const ends = [["", "donde convenga"], ["start", portal?.zone === zone ? "en el portal" : "donde estoy"], ...map.exits.filter((e) => e[2]).map((e) => [e[2], `en la salida a ${e[2]}`])];
+  const ends = [["", "donde convenga"], ["start", portal?.zone === zone ? "en el portal" : "donde estoy"],
+    // nobody marked the portal yet: choosing it here marks it where you are
+    ...(!portal && maps.byName.get(zone).color === "black" ? [["portal", "en el portal seguro (caí donde dice «vos»)"]] : []), ...map.exits.filter((e) => e[2]).map((e) => [e[2], `en la salida a ${e[2]}`])];
   const chosen = ends.some(([k]) => k === goal.end) ? goal.end : "", exit = map.exits.find((e) => e[2] === chosen);
   const end = exit ? [exit[0], exit[1]] : chosen === "start" ? (portal?.zone === zone ? [portal.x, portal.z] : at) : null;
   if (ui.swept.key !== key) ui.swept = { key, plan: S.planSweep(target.grid, target.field, { start: at, end, minutes }), rows: null };
@@ -662,14 +665,18 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
   ui.path = { zone, points: plan.path }; view.draw();
   const km = num(plan.meters / 1000), kpi = (v, l) => h("div", { class: "kpi" }, h("div", { class: "v" }, v), h("div", { class: "l" }, l));
   const found = Math.round(plan.found), kinds = mammothsAt(zone), late = plan.minutes > minutes + 1;
-  const areas = areasOf(plan.path);
+  const areas = areasOf(plan.path), toPortal = portal?.zone === zone && chosen === "start";
   result.replaceChildren(...[
     h("div", { class: "kpis" }, kpi(`${Math.round(plan.minutes)}′`, "de recorrido"), kpi(`${km} km`, "a caballo"),
       hunt && !target.herd ? kpi(pct(plan.share), "del mapa a la vista") : kpi(`~${found}`, hunt ? "mamuts T8" : goal.enchanted ? "nodos encantados" : "nodos con carga")),
     minutes < goal.minutes ? h("p", { class: "warn" }, `Lo acorté a ${Math.round(minutes)} min para que llegues al portal.`) : null,
+    toPortal && !late ? h("p", {}, "Si salís ahora, ", h("strong", {}, `estás en el portal a las ${clock(Date.now() + plan.minutes * 60000)}`), ".") : null,
     late ? h("p", { class: "warn" }, "Ese final queda lejos: solo llegar ya lleva más que el tiempo que pusiste.") : null,
     h("p", {}, h("strong", {}, "Seguí las flechas"), areas.length > 1 && areas.length < 7 ? `: ${areas.join(" → ")}.` : " desde donde estás."),
-    h("label", { class: "field" }, h("span", {}, "Terminar"), h("select", { onchange: (e) => set({ end: e.target.value }) }, ends.map(([k, t]) => h("option", { value: k, selected: k === chosen }, t)))),
+    h("label", { class: "field" }, h("span", {}, "Terminar"), h("select", { onchange: (e) => {
+      if (e.target.value !== "portal") return set({ end: e.target.value });
+      markPortal(here); set({ end: "start" }); toast("Portal marcado: el recorrido termina ahí");
+    } }, ends.map(([k, t]) => h("option", { value: k, selected: k === chosen }, t)))),
     hunt && !target.herd ? h("p", { class: "muted" }, kinds.includes("guardian") ? `Buscás el Blanco anciano (2 espadas): si lo matás acá, la cría es ${chanceText(M.MAMMOTHS.guardian[1] * lootAt(zone))}${M.MAMMOTHS.guardian[1] * lootAt(zone) < 1 ? " (segura con Premium)" : ""}. No está siempre: si terminás de barrer y no aparece, pasá a otro mapa.`
       : "Acá solo sale el Aspecto (1 espada), que da cuero pero no cría.") : null,
     h("p", { class: "muted" }, "Los números son una estimación y la línea es orientativa: esquivá lo que haya en el medio.")].filter(Boolean));
@@ -709,16 +716,16 @@ function portalCard(portal, here, goal) {
     const at = here ?? (ui.zone === portal.zone ? portal : null), back = at && wayBack(portal, ui.zone, [at.x, at.z]), left = portalMinutes(portal);
     const leave = back && new Date(Date.now() + (left - back.minutes - SPARE_MINUTES) * 60000);
     return h("div", { class: "card portal" }, h("div", { class: "head" }, h("h2", {}, "Portal seguro"), h("span", { class: `p ${left > 30 ? "high" : left > 12 ? "medium" : "low"}` }, `${Math.floor(left)} min`)),
-      h("p", {}, `Tu portal está en ${portal.zone} y se cierra a las ${clock(portal.at + S.PORTAL_MINUTES * 60000)}.`),
-      back ? h("p", {}, h("strong", {}, leave > new Date() ? `Empezá a volver a las ${clock(leave)}. ` : "¡Volvé ya! "), `Son ~${Math.max(1, Math.round(back.minutes))} min${back.maps.length > 1 ? `: ${back.maps.join(" → ")}` : " por este mapa"}.`)
+      h("p", {}, `Tu portal está en ${portal.zone} y se cierra a las ${clock(portal.at + S.PORTAL_MINUTES * 60000)}. Podés irte antes, cuando quieras.`),
+      back ? h("p", {}, h("strong", {}, leave > new Date() ? `Como muy tarde, empezá a volver a las ${clock(leave)}. ` : "¡Volvé ya! "), `Son ~${Math.max(1, Math.round(back.minutes))} min${back.maps.length > 1 ? `: ${back.maps.join(" → ")}` : " por este mapa"}.`)
         : ui.zone === portal.zone || here ? null : h("p", { class: "muted" }, "Tocá en el mapa dónde estás y te digo cuánto tardás en volver."),
       h("p", { class: "muted" }, "Se pierde si sacás cosas de un banco o cofre, si te pasan algo por intercambio o si entrás a una ciudad o hideout."),
       h("button", { class: "btn", onclick: () => { writePref("portal", "null"); render(); } }, "Ya volví / se cerró"));
   }
   if (maps.byName.get(ui.zone)?.color !== "black") return portalCities(goal);
   return h("div", { class: "card portal" }, h("h2", {}, "¿Caíste con el portal seguro?"),
-    h("p", { class: "muted" }, "Te da 90 minutos para volver por el mismo lugar. Marcá dónde caíste y te aviso cuándo pegar la vuelta."),
-    h("button", { class: "btn primary", disabled: !here, onclick: () => { writePref("portal", JSON.stringify({ zone: ui.zone, x: here.x, z: here.z, at: Date.now() })); render(); } }, here ? "Sí, caí donde marqué" : "Primero tocá el mapa"),
+    h("p", { class: "muted" }, "Dura hasta 90 minutos, pero podés volver cuando quieras. Marcá dónde caíste y el recorrido puede terminar ahí, en los minutos que elijas."),
+    h("button", { class: "btn primary", disabled: !here, onclick: () => { markPortal(here); render(); } }, here ? "Sí, caí donde marqué" : "Primero tocá el mapa"),
     portalCities(goal, true));
 }
 

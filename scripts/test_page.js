@@ -255,8 +255,21 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   await p.click('.chip:text-is("Recursos")'); await p.click('.chip:text-is("solo T8")'); await p.click('.chip:text-is("mineral")'); await p.click('.chip:text-is("10 min")');
   await p.waitForFunction(() => /nodos con carga/.test(document.querySelector('.kpis')?.textContent ?? '') && /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
   check(Number((await p.locator('.kpi .v').first().textContent()).replace('′', '')) <= 10, 'the route takes longer than the time given');
+  // the end of the route can be the portal without having marked it before
+  const ending = p.locator('.field select');
+  await ending.selectOption('portal');
+  await p.waitForFunction(() => /Tu portal está en Sunfang Dawn/.test(document.querySelector('#app').textContent) && document.querySelector('.kpis'), null, { timeout: 20000 });
+  check(await ending.evaluate((e) => e.selectedOptions[0].textContent) === 'en el portal', 'choosing the portal as the end does not stay chosen');
+  check(await ending.locator('option[value=portal]').count() === 0, 'it offers to mark a portal that is already marked');
+  check(/Si salís ahora, estás en el portal a las \d\d:\d\d/.test(await sweep()), 'it does not say when you are back at the portal');
+  // staying for a short while is fine: the 90 minutes are only the limit
+  await p.click('.chip:text-is("5 min")'); await p.waitForFunction(() => parseInt(document.querySelector('.kpis .v')?.textContent) <= 5, null, { timeout: 20000 });
+  await checkTargets('a short route'); await p.screenshot({ path: 'screenshot_16_portal_end.png', fullPage: true });
+  await p.click('.chip:text-is("10 min")'); await p.waitForFunction(() => parseInt(document.querySelector('.kpis .v')?.textContent) > 5, null, { timeout: 20000 });
+  await p.click('text=Ya volví / se cerró'); await p.waitForFunction(() => document.querySelector('.kpis'), null, { timeout: 20000 });
+  await ending.selectOption(''); await p.waitForFunction(() => document.querySelector('.kpis'), null, { timeout: 20000 });
   await p.click('button:text-is("Sí, caí donde marqué")');
-  check(/Tu portal está en Sunfang Dawn/.test(await sweep()) && /Empezá a volver a las \d\d:\d\d/.test(await sweep()), 'the portal does not say when to go back');
+  check(/Tu portal está en Sunfang Dawn/.test(await sweep()) && /Como muy tarde, empezá a volver a las \d\d:\d\d/.test(await sweep()), 'the portal does not say when to go back');
   await p.waitForFunction(() => /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
   await checkSpanish('route inside a map'); await checkTargets('route inside a map');
   await p.screenshot({ path: 'screenshot_14_sweep.png', fullPage: true });
