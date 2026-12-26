@@ -6,7 +6,7 @@
 export const ENC_WEIGHT = { 0: 0.25, 1: 1.0, 2: 2.0, 3: 4.0 }; // no .4: it is a timed event, not a respawning node
 export const ENC_PRIOR_STRENGTH = 30;
 export const MIN_ENCHANTED_TIER = 4;
-export const DEFAULT_METHOD = "robust";
+export const DEFAULT_METHOD = "game";
 export const MIN_CYCLES = 3;
 export const TOLERANCE = 0.10;
 export const P_MAX = 0.90;
@@ -14,6 +14,11 @@ export const P_MIN = 0.02;
 export const P_NO_DATA = 0.50;
 export const MAX_INFORMATIVE_CYCLE = 120;
 export const CREATURES = ["mammoth"];
+// How the game refills an empty node, {tier: [minutes between tries, chance]}: see model.py
+export const REGROWTH = { 1: [2, 1], 2: [1, 1], 3: [2, 1], 4: [4, 1], 5: [12, 1], 6: [15, 0.2554], 7: [15, 0.0669], 8: [15, 0.0537] };
+export const SURE_REGROWTH = ["hide"];
+export const COLORS = ["blue", "yellow", "red", "black", "avalon", "?"];
+export const P_MAX_PRIOR = [0.6, 5];
 export const PRIOR_WINDOW = { mammoth: [7.5, 22.5] };
 export const RESOURCE_TOLERANCE = { mammoth: 0.5 };
 /** Kinds of mammoth: [tier, calf chance per kill according to the game files]. */
@@ -110,7 +115,19 @@ export function summarizeRespawn(intervals) {
   return { rt: map(rt), t: map(t), global: map(f) };
 }
 
+export function gameWindow(resource, tier) {
+  const [step, chance] = REGROWTH[tier];
+  if (chance >= 1 || SURE_REGROWTH.includes(resource)) return [0.5 * step, 1.5 * step, step, 1];
+  return [0.5 * step, step * (0.5 + Math.log(0.1) / Math.log(1 - chance)), step, chance];
+}
+
+export function regrown([lo, hi, step, chance], elapsed) {
+  if (chance < 1) return 1 - (1 - chance) ** Math.max(0, elapsed / step - 0.5);
+  return Math.max(0, Math.min(1, (elapsed - lo) / (hi - lo)));
+}
+
 export function estimate(summary, resource, tier, method = DEFAULT_METHOD) {
+  if (method === "game" && REGROWTH[tier] && family(resource) === "node") return [gameWindow(resource, tier), "game"];
   const field = method === "interval" ? "n" : "n_short";
   const fam = family(resource);
   let r = null, source = null;
@@ -147,30 +164,33 @@ export function probFull(state, window, now, pMax = P_MAX) {
   if (!state) return Math.min(P_NO_DATA, pMax);
   if (state[0] === "full") return Math.max(Math.min(P_NO_DATA, pMax), P_MAX - minutes(state[1], now) / 240);
   if (!window) return Math.min(P_NO_DATA, pMax);
-  const elapsed = minutes(state[1], now);
-  const [lo, hi] = window;
-  if (elapsed <= lo) return P_MIN;
-  if (elapsed >= hi) return pMax;
-  return P_MIN + (pMax - P_MIN) * (elapsed - lo) / (hi - lo);
+  return P_MIN + (pMax - P_MIN) * regrown(window, minutes(state[1], now));
 }
 
 export function pMaxByColor(rows, summary, method = DEFAULT_METHOD, minimum = 20) {
-  const counts = new Map();
+  const counts = new Map(), [share, weight] = P_MAX_PRIOR;
+  const likely = new Map(method === "game" ? COLORS.map((c) => [`node|${c}`, [share * weight, weight]]) : []);
   for (const obs of byNode(rows).values()) {
     for (let i = 1; i < obs.length; i++) {
       const state = currentState(obs.slice(0, i));
       if (!state || state[0] !== "empty") continue;
       const o = obs[i];
-      const [window] = estimate(summary, o.resource, o.tier, method);
-      if (!window || minutes(state[1], o.ts) < window[1]) continue;
+      const [window, source] = estimate(summary, o.resource, o.tier, method);
       const k = `${family(o.resource)}|${o.color || "?"}`;
+      if (source === "game") {
+        const c = likely.get(k);
+        c[0] += o.state !== "empty" ? 1 : 0; c[1] += regrown(window, minutes(state[1], o.ts));
+        continue;
+      }
+      if (!window || minutes(state[1], o.ts) < window[1]) continue;
       if (!counts.has(k)) counts.set(k, [0, 0]);
       const c = counts.get(k);
       c[0] += o.state !== "empty" ? 1 : 0; c[1] += 1;
     }
   }
-  const out = new Map();
-  for (const [k, [a, n]] of counts) if (n >= minimum) out.set(k, Math.max(P_MIN, Math.min(P_MAX, a / n)));
+  const out = new Map(), rate = ([a, n]) => Math.max(P_MIN, Math.min(P_MAX, a / n));
+  for (const [k, c] of likely) out.set(k, rate(c));
+  for (const [k, c] of counts) if (c[1] >= minimum) out.set(k, rate(c));
   return out;
 }
 export const pmaxFor = (pmax, resource, color) => pmax.get(`${family(resource)}|${color || "?"}`) ?? P_MAX;
@@ -337,7 +357,7 @@ export function planRoute(ctx, network, start, budget, { roundTrip = false, k = 
   const stops = [];
   const dfs = (current, t, value, remaining) => {
     const end = t + (roundTrip ? dist[current][start] : 0);
-    if (end <= budget && (value > best.value + 1e-9 || (Math.abs(value - best.value) < 1e-9 && end < best.min))) {
+    if (end <= budget && (value > best.value + 1e-9 || (Math.abs(value - best.value) < 1e-9 && end < best.min - 1e-9))) {
       best.value = value; best.min = end; best.stops = stops.map((p) => [...p]);
     }
     for (const z of [...remaining].sort()) {

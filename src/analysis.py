@@ -218,7 +218,7 @@ def main():
     p = argparse.ArgumentParser(description="Albion Online node analysis")
     p.add_argument("what", nargs="?", default="all",
                    choices=("all", "respawn", "zones", "ready", "mammoths", "hunt"))
-    p.add_argument("--method", choices=("interval", "robust"), default=m.DEFAULT_METHOD)
+    p.add_argument("--method", choices=("game", "robust", "interval"), default=m.DEFAULT_METHOD)
     a = p.parse_args()
 
     con = connect()

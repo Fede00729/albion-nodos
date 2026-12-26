@@ -85,9 +85,9 @@ def test_windows_and_competition(case):
     rows = m.load_observations(con, until=now)
     res = m.summarize_respawn(m.respawn_intervals(rows))
     for rec, tier in data["groups"]:
-        (lo, hi), source = m.estimate(res, rec, tier)
-        (jlo, jhi), jsource = js["windows"][f"{rec}|{tier}"]
-        assert source == jsource and lo == pytest.approx(jlo) and hi == pytest.approx(jhi)
+        window, source = m.estimate(res, rec, tier)
+        jwindow, jsource = js["windows"][f"{rec}|{tier}"]
+        assert source == jsource and list(window) == pytest.approx(jwindow)
     pmax = m.p_max_by_color(rows, res)
     assert {f"{f}|{c}": p for (f, c), p in pmax.items()} == pytest.approx(js["pmax"])
 

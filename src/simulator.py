@@ -23,7 +23,9 @@ UTC = dt.timezone.utc
 START = dt.datetime(2026, 1, 5, tzinfo=UTC)
 
 # ---- parameters of the fictional world
-TIER_RESPAWN = {4: 20, 5: 25, 6: 30, 7: 35, 8: 40}    # real minutes (truth)
+# Two worlds. "game": nodes come back the way the game files say (model.REGROWTH). "fixed": every tier takes
+# a made-up fixed time; it only serves to check that the robust and interval methods find a known value.
+TIER_RESPAWN = {4: 20, 5: 25, 6: 30, 7: 35, 8: 40}    # minutes, in the fixed world
 JITTER = 0.10                                         # ±10% per respawn
 ENC_PROBS = {                                         # P(.0) .. P(.3) by color
     "yellow": [0.60, 0.30, 0.08, 0.02],
@@ -51,7 +53,8 @@ class Node:
 
 
 class World:
-    def __init__(self, seed=0, zones_per_color=4, nodes_per_zone=(6, 10)):
+    def __init__(self, seed=0, zones_per_color=4, nodes_per_zone=(6, 10), regrowth="game"):
+        self.regrowth = regrowth
         self.rng = random.Random(seed)
         r = self.rng
         self.zones = []           # (name, tier, color)
@@ -99,6 +102,12 @@ class World:
     def respawn(self, node):
         if node.is_mammoth:
             return self.rng.uniform(*MAMMOTH_RESPAWN)
+        if self.regrowth == "game":
+            step, chance = m.REGROWTH[node.tier]
+            total = step * self.rng.uniform(0.5, 1.5)
+            while self.rng.random() >= chance:
+                total += step * self.rng.uniform(0.5, 1.5)
+            return total
         return TIER_RESPAWN[node.tier] * self.rng.uniform(1 - JITTER, 1 + JITTER)
 
     # ---- database
@@ -253,9 +262,9 @@ def populate(con, world, days, sessions_per_day=2, duration=60, strategy="random
 
 
 def compare(seed=1, warmup_days=5, trial_days=10, sessions_per_day=3, duration=60,
-            db="sim_compare.db", verbose=True):
+            db="sim_compare.db", verbose=True, regrowth="game"):
     """A/B experiment: first collect data at random, then alternate strategies."""
-    world = World(seed)
+    world = World(seed, regrowth=regrowth)
     con = new_db(db)
     world.build(con)
     populate(con, world, warmup_days, sessions_per_day, duration, "measurement")
@@ -280,7 +289,8 @@ def compare(seed=1, warmup_days=5, trial_days=10, sessions_per_day=3, duration=6
         print(f"Route : {out['route']:.1f} points/hour  ({out['route'] / out['random'] - 1:+.0%})")
         print(f"Difference: {diff:+.1f}  bootstrap 95% CI [{lo:+.1f}, {hi:+.1f}]  -> "
               + ("the route WINS" if lo > 0 else "inconclusive"))
-        truth_vs_estimate(con)
+        if regrowth == "fixed":
+            truth_vs_estimate(con)
     return out
 
 
@@ -355,6 +365,7 @@ def main():
     c.add_argument("--seed", type=int, default=1)
     c.add_argument("--warmup", type=int, default=5)
     c.add_argument("--trial", type=int, default=10)
+    c.add_argument("--regrowth", choices=("game", "fixed"), default="game", help="how nodes come back")
     c.add_argument("--db", default="sim_compare.db")
     x = p.parse_args()
     if x.cmd == "populate":
@@ -368,7 +379,7 @@ def main():
     elif x.cmd == "hunt":
         compare_hunt(x.seed, max_lap=x.lap, db=x.db)
     else:
-        compare(x.seed, x.warmup, x.trial, db=x.db)
+        compare(x.seed, x.warmup, x.trial, db=x.db, regrowth=x.regrowth)
 
 
 if __name__ == "__main__":

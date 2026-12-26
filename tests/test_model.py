@@ -43,9 +43,9 @@ def test_robust_ignores_long_cycles():
 def test_fallback_to_tier_and_global():
     res = m.summarize_respawn(cycles([30, 31, 32], "wood", 6) + cycles([50], "fiber", 6)
                             + cycles([60, 61, 62], "stone", 7))
-    assert m.estimate(res, "fiber", 6)[1] == "tier"
-    assert m.estimate(res, "hide", 8)[1] == "global"
-    assert m.estimate(m.summarize_respawn([]), "wood", 6) == (None, "no data")
+    assert m.estimate(res, "fiber", 6, "robust")[1] == "tier"
+    assert m.estimate(res, "hide", 8, "robust")[1] == "global"
+    assert m.estimate(m.summarize_respawn([]), "wood", 6, "robust") == (None, "no data")
 
 
 def test_current_state():
@@ -73,9 +73,38 @@ def test_p_max_learns_competition():
         rows += [row(i, 0, "harvested", color="black"),
                   row(i, 100, "harvested" if i < 12 else "empty", color="black")]
     res = m.summarize_respawn(cycles([30, 31, 32]))
-    pmax = m.p_max_by_color(rows, res)
+    pmax = m.p_max_by_color(rows, res, "robust")
     assert pmax[("node", "black")] == pytest.approx(0.4)
     assert pmax[("node", "yellow")] == m.P_MAX  # no data, default value
+
+
+def test_game_times_by_tier():
+    p = lambda resource, tier, minutes: m.regrown(m.game_window(resource, tier), minutes)
+    assert p("wood", 5, 5) == 0 and p("wood", 5, 12) == pytest.approx(0.5) and p("wood", 5, 18) == 1
+    # T7: one chance in 15 every 15 minutes. Half an hour later it is almost surely still empty
+    assert p("ore", 7, 30) < 0.12 and 0.4 < p("ore", 7, 150) < 0.6 and p("ore", 7, 600) > 0.9
+    assert p("fiber", 8, 240) < p("fiber", 7, 240) < p("fiber", 6, 240)
+    assert p("hide", 8, 23) == 1  # an animal, not a node
+    for tier in m.REGROWTH:
+        ps = [p("wood", tier, t) for t in range(0, 1500, 7)]
+        assert ps == sorted(ps) and 0 <= ps[0] and ps[-1] <= 1
+        assert p("wood", tier, m.game_window("wood", tier)[1]) >= 0.9 - 1e-9
+
+
+def test_with_the_game_times_the_t7_is_not_sent_back_in_half_an_hour():
+    # the old model learned a short time from the T5 and used it for the T7 too
+    res = m.summarize_respawn(cycles([12, 13, 14], "ore", 5) + cycles([900], "ore", 7))
+    now, state = T0 + dt.timedelta(minutes=30), ("empty", T0, True)
+    old, new = (m.prob_full(state, m.estimate(res, "ore", 7, how)[0], now, 0.6) for how in ("robust", "game"))
+    assert old == 0.6 and new < 0.1
+
+
+def test_game_times_learn_how_much_the_others_leave():
+    rows = []
+    for i in range(60):  # a T5 after 40 minutes has been refilled for sure; found in 1 of every 4 visits
+        rows += [row(i, 0, "harvested", color="red", tier=5), row(i, 40, "harvested" if i % 4 == 0 else "empty", color="red", tier=5)]
+    pmax = m.p_max_by_color(rows, m.summarize_respawn([]))
+    assert pmax[("node", "red")] == pytest.approx((15 + 3) / 65) and pmax[("node", "black")] == pytest.approx(0.6)
 
 
 def test_robust_withstands_contaminated_empties():

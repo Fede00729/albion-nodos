@@ -10,7 +10,8 @@ import validate
 @pytest.fixture(scope="module")
 def experiment(tmp_path_factory):
     db = tmp_path_factory.mktemp("sim") / "exp.db"
-    return sim.compare(seed=1, warmup_days=5, trial_days=10, db=str(db), verbose=False)
+    """The world of made-up fixed times, where the respawn to find is known."""
+    return sim.compare(seed=1, warmup_days=5, trial_days=10, db=str(db), verbose=False, regrowth="fixed")
 
 
 @pytest.mark.slow
@@ -37,6 +38,17 @@ def test_calibrated_model_passes_backtest(experiment):
     r = validate.evaluate(rows, "robust")
     checks, ok = validate.verdict(r)
     assert ok, checks
+
+
+@pytest.mark.slow
+def test_game_times_predict_well_in_a_world_with_those_times(tmp_path):
+    for seed in (1, 2, 3):
+        r = sim.compare(seed=seed, db=str(tmp_path / f"{seed}.db"), verbose=False)
+        rows = [x for x in m.load_observations(r["con"]) if x["resource"] != "mammoth"]
+        game, robust = (validate.evaluate(rows, how) for how in ("game", "robust"))
+        checks, ok = validate.verdict(game)
+        assert ok, (seed, checks)
+        assert game["brier"] < robust["brier"], seed
 
 
 @pytest.mark.slow

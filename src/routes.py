@@ -157,7 +157,7 @@ def plan_route(con, start, budget, now=None, round_trip=False, k=7, method=m.DEF
     def dfs(current, t, value, stops, remaining):
         end = t + (dist[current][start] if round_trip else 0)
         if end <= budget and (value > best["value"] + 1e-9 or
-                                   (abs(value - best["value"]) < 1e-9 and end < best["min"])):
+                                   (abs(value - best["value"]) < 1e-9 and end < best["min"] - 1e-9)):
             best.update(value=value, min=end, stops=list(stops))
         for z in sorted(remaining):
             arrival = t + dist[current][z]
@@ -311,7 +311,7 @@ def main():
     p.add_argument("minutes", type=float)
     p.add_argument("--round-trip", action="store_true", help="end in the starting zone")
     p.add_argument("--k", type=int, default=7, help="candidate zones to combine (more = slower)")
-    p.add_argument("--method", choices=("interval", "robust"), default=m.DEFAULT_METHOD)
+    p.add_argument("--method", choices=("game", "robust", "interval"), default=m.DEFAULT_METHOD)
     p.add_argument("--mode", choices=("gathering", "hunt"), default="gathering",
                    help="hunt: mammoth circuit; 'minutes' = maximum length of a lap")
     a = p.parse_args()

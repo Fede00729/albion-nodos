@@ -122,7 +122,7 @@ def main():
     p.add_argument("--since", type=dt.date.fromisoformat)
     a = p.parse_args()
     rows = m.load_observations(connect())
-    for method, calibrate in (("robust", True), ("interval", True), ("robust", False)):
+    for method, calibrate in (("game", True), ("robust", True), ("interval", True), ("robust", False)):
         r = evaluate(rows, method, a.since, calibrate)
         print(f"\n== Method: {method}{'' if calibrate else ' WITHOUT competition calibration'} ==")
         if r is None:

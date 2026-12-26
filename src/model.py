@@ -11,11 +11,15 @@ it already respawned, and the lower bound is inflated. Hence two methods:
   - "robust":   assumes a nearly fixed time per tier and looks for the value R that contradicts
                 the fewest cycles (upper bounds below R + lower bounds above R). A contaminated
                 'empty' counts as a single contradiction instead of dragging the median.
+  - "game" (default): does not estimate the time: it uses the one in the game files, which for T6 and
+                above is a lottery every 15 minutes and takes hours. From your data it only learns how
+                much the other players leave. The other two are kept to check it against what you see.
 validate.py compares them on real data and tells you which one works better.
 """
 import datetime as dt
 import functools
 import json
+import math
 import pathlib
 import statistics as st
 from collections import Counter, defaultdict
@@ -33,7 +37,7 @@ ENC_WEIGHT = {0: 0.25, 1: 1.0, 2: 2.0, 3: 4.0}
 ENC_PRIOR_STRENGTH = 30
 MIN_ENCHANTED_TIER = 4  # T1 to T3 are never enchanted
 
-DEFAULT_METHOD = "robust"
+DEFAULT_METHOD = "game"  # respawn times of the game files; "robust" and "interval" only use what you logged
 MIN_CYCLES = 3          # minimum cycles to trust a (resource, tier) group
 TOLERANCE = 0.10        # ±10% window around the robust estimate
 P_MAX = 0.90            # even after respawning, another player may have beaten you to it
@@ -45,6 +49,13 @@ MAX_INFORMATIVE_CYCLE = 120  # minutes; see _summarize
 # 'harvested' = you killed it. They share all the respawn logic but are never mixed with
 # gathering nodes when estimating (different family).
 CREATURES = ("mammoth",)
+
+# How the game refills an empty node (harvestables.xml, checked 2026-12-26): every so many minutes, give or
+# take half, it has a chance of getting a charge back. {tier: (minutes between tries, chance)}
+REGROWTH = {1: (2, 1), 2: (1, 1), 3: (2, 1), 4: (4, 1), 5: (12, 1), 6: (15, 0.2554), 7: (15, 0.0669), 8: (15, 0.0537)}
+SURE_REGROWTH = ("hide",)     # they are animals: a new one always comes at the first try (mobs.xml)
+COLORS = ("blue", "yellow", "red", "black", "avalon", "?")
+P_MAX_PRIOR = (0.6, 5)        # what the others leave before having data, and how many visits it is worth
 # Prior window (minutes) until there is data of your own. Mammoth: 450-1350 s according to
 # albiondatabase.com (taken from the game's database, to be checked in the field).
 PRIOR_WINDOW = {"mammoth": (7.5, 22.5)}
@@ -166,8 +177,27 @@ def summarize_respawn(intervals):
     }
 
 
+def game_window(resource, tier):
+    """(lo, hi, minutes between tries, chance): from the first moment it can be back until it is 90% sure."""
+    step, chance = REGROWTH[tier]
+    if chance >= 1 or resource in SURE_REGROWTH:
+        return 0.5 * step, 1.5 * step, step, 1
+    return 0.5 * step, step * (0.5 + math.log(0.1) / math.log(1 - chance)), step, chance
+
+
+def regrown(window, elapsed):
+    """Chance that the game has already refilled it, whatever the other players do."""
+    lo, hi, *curve = window
+    if curve and curve[1] < 1:
+        step, chance = curve
+        return 1 - (1 - chance) ** max(0.0, elapsed / step - 0.5)
+    return max(0.0, min(1.0, (elapsed - lo) / (hi - lo)))
+
+
 def estimate(summary, resource, tier, method=DEFAULT_METHOD):
-    """Window (lo, hi) in minutes in which the respawn is expected, and where it came from."""
+    """Window (lo, hi, ...) in minutes in which the respawn is expected, and where it came from."""
+    if method == "game" and tier in REGROWTH and family(resource) == "node":
+        return game_window(resource, tier), "game"
     field = "n" if method == "interval" else "n_short"
     f = family(resource)
     for level, key, source in (("rt", (resource, tier), "own"), ("t", (f, tier), "tier")):
@@ -222,33 +252,36 @@ def prob_full(state, window, now, p_max=P_MAX):
     if window is None:
         return min(P_NO_DATA, p_max)
     elapsed = minutes(state[1], now)
-    lo, hi = window
-    if elapsed <= lo:
-        return P_MIN
-    if elapsed >= hi:
-        return p_max
-    return P_MIN + (p_max - P_MIN) * (elapsed - lo) / (hi - lo)
+    return P_MIN + (p_max - P_MIN) * regrown(window, elapsed)
 
 
 def p_max_by_color(rows, summary, method=DEFAULT_METHOD, minimum=20):
     """Learn, per zone color, how often you found a node full once its respawn window had
     already passed. It reflects competition from other players in each kind of zone.
+    With the game's times, which can take hours, every return counts for the chance of being refilled.
     Returns {(family, color): p}; without data, P_MAX. Read it through pmax_for()."""
     counts = defaultdict(lambda: [0, 0])
+    share, weight = P_MAX_PRIOR
+    likely = {("node", c): [share * weight, weight] for c in COLORS} if method == "game" else {}
     for obs in by_node(rows).values():
         for i in range(1, len(obs)):
             state = current_state(obs[:i])
             if state is None or state[0] != "empty":
                 continue
             o = obs[i]
-            window, _ = estimate(summary, o["resource"], o["tier"], method)
+            window, source = estimate(summary, o["resource"], o["tier"], method)
+            if source == "game":
+                c = likely[(family(o["resource"]), o["color"] or "?")]
+                c[0] += o["state"] != "empty"
+                c[1] += regrown(window, minutes(state[1], parse_ts(o["ts"])))
+                continue
             if window is None or minutes(state[1], parse_ts(o["ts"])) < window[1]:
                 continue
             c = counts[(family(o["resource"]), o["color"] or "?")]
             c[0] += o["state"] != "empty"
             c[1] += 1
-    return defaultdict(lambda: P_MAX,
-                       {k: max(P_MIN, min(P_MAX, a / n)) for k, (a, n) in counts.items() if n >= minimum})
+    fitted = likely | {k: c for k, c in counts.items() if c[1] >= minimum}
+    return defaultdict(lambda: P_MAX, {k: max(P_MIN, min(P_MAX, a / n)) for k, (a, n) in fitted.items()})
 
 
 def pmax_for(pmax, resource, color):
