@@ -65,6 +65,18 @@ def test_drawings_match_the_catalog():
                 assert d["tiers"][material][quality] and max(d["tiers"][material][quality]) <= m["tier"]
 
 
+def test_places_of_the_resource_sources():
+    read = lambda id_: json.loads((ROOT / "web" / "maps" / f"{id_}.json").read_text(encoding="utf-8"))
+    assert [220, -290, "medium"] in read("2357")["sources"] and len(read("2357")["sources"]) == 5
+    for m in MAPS:
+        if "id" not in m:
+            continue
+        d = read(m["id"])
+        x0, z0, x1, z1 = d["bounds"]
+        assert all(x0 <= x <= x1 and z0 <= z <= z1 and size in ("small", "medium") for x, z, size in d["sources"]), m["name"]
+        assert not d["sources"] or (m["color"] in ("yellow", "red", "black") and 5 <= m["tier"] <= 8)
+
+
 def run_js(code):
     script = f"""
       import {{ readFileSync }} from "node:fs";

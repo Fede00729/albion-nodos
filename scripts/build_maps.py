@@ -7,7 +7,7 @@ Source: the game files published in https://github.com/ao-data/ao-bin-dumps. Onl
   git clone --depth 1 --filter=blob:none --sparse https://github.com/ao-data/ao-bin-dumps.git /tmp/dumps
   cd /tmp/dumps && git sparse-checkout set --no-cone '/cluster/*.xml' /templates/GREEN/ /templates/RED/ \\
       /templates/DEAD/ /templates/NONE/ /resourcedistpresets.xml /rareresourcedistribution.xml \\
-      /outlandsteleportationportals.xml
+      /outlandsteleportationportals.xml /dynamicclusters.xml
 Usage: python scripts/build_maps.py /tmp/dumps
 
 How it finds what can appear in each spot:
@@ -175,6 +175,13 @@ def load_portals(dumps):
             for p in ET.parse(dumps / "outlandsteleportationportals.xml").getroot().iter("portal") for d in p}
 
 
+def load_sources(dumps):
+    """{map file: [[x, z, "small" or "medium"]]}: places where the game may put a group of nodes of one
+    material, marked on the in-game minimap for 24 hours (dynamictemplates.xml). Safe maps never get one."""
+    return {c.get("name"): [[*map(round, position(s)), s.get("size")] for s in c]
+            for c in ET.parse(dumps / "dynamicclusters.xml").getroot()}
+
+
 def load_enchant(dumps):
     """{distribution: {tier or "*": [P(.0), P(.1), P(.2), P(.3)]}}"""
     out = {}
@@ -191,6 +198,7 @@ def load_enchant(dumps):
 def build(dumps):
     dumps = pathlib.Path(dumps)
     presets, geometry, portals = load_presets(dumps), Geometry(dumps), load_portals(dumps)
+    sources = load_sources(dumps)
     clusters = [c for c in ET.parse(dumps / "cluster" / "world.xml").getroot().iter("cluster")
                 if c.get("file") and c.get("enabled") == "true" and "Test" not in c.get("displayname")]
     name_of = {c.get("id"): c.get("displayname") for c in clusters}
@@ -251,6 +259,7 @@ def build(dumps):
                 "grid": [GRID_ORIGIN, CELL, GRID_COLUMNS],
                 "spots": {m: {q: to_grid(points) for q, points in qs.items()} for m, qs in spots.items()},
                 "tiers": {m: {q: list(tiers[m][q]) for q in spots[m]} for m in spots},
+                "sources": sources.get(file.split(".")[0], []) if row["color"] in ("yellow", "red", "black") else [],
                 "counts": {m: {q: list(tiers[m][q].values()) for q in spots[m]} for m in spots}}
     return maps, details
 
