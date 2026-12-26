@@ -92,3 +92,44 @@ def test_taking_a_stop_out_does_not_make_the_route_longer_than_the_time():
       }
       return out;""")
     assert max(minutes) <= 20.01
+
+
+@needs_node
+def test_marked_sources_have_the_nodes_the_game_puts_there():
+    small, unknown, medium, points = run("""return [S.sourceNodes("small", 8, 7), S.sourceNodes("small", 8), S.sourceNodes("medium", 8), S.sourcePoints({ x: 0, z: 0, size: "medium" })];""")
+    assert small == {"7": 10} and sum(unknown.values()) == pytest.approx(10)
+    assert medium == {"8": 6, "7": 11, "6": 23} and len(points) == 40
+    for tier in "5678":
+        assert run(f"""return [S.sourceNodes("small", {tier}), S.sourceNodes("medium", {tier})].map((n) => Object.values(n).reduce((a, b) => a + b, 0))""") == [pytest.approx(10), 40]
+
+
+@needs_node
+def test_the_route_passes_by_what_somebody_marked():
+    r = run("""const out = [];
+      for (const [x, z, size] of read("maps/2357.json").sources) {
+        const source = { x, z, size }, points = S.sourcePoints(source), grid = S.gridOf({ ...map, spots: [...map.spots, ...points] });
+        const f = S.fieldOf(map, grid, (r, t) => (t === 8 ? { value: 16, p: S.presence(r, t), seconds: 85 } : null), { known: points.map((p) => ({ ...p, value: 1, p: 0.05, seconds: 60 })) });
+        const plan = S.planSweep(grid, S.prefer(f, grid, [source]), { start: [100, 50], end: [100, 50], minutes: 20 });
+        out.push([S.passes(plan.path, source), plan.minutes, plan.found]);
+      }
+      return out;""")
+    assert len(r) == 5
+    for passes, minutes, found in r:
+        assert passes and minutes <= 20.01 and 0 < found < 60
+
+
+@needs_node
+def test_tool_speed():
+    same, better, much_better, worse, impossible = run("return [S.nodeSeconds(6), S.nodeSeconds(6, 7), S.nodeSeconds(4, 8), S.nodeSeconds(7, 6), S.nodeSeconds(8, 6)];")
+    assert impossible is None and better < same
+    assert worse == pytest.approx(10 + 10 * 4 * 1.5) and much_better == pytest.approx(10 + 4 * 2 * 0.25)
+
+
+@needs_node
+def test_a_group_too_big_for_the_time_is_not_left_out():
+    # ten mammoths take half an hour: with ten minutes, go anyway and kill the ones that fit
+    passes, minutes, found = run("""const source = { x: 300, z: 140, size: "small" }, points = S.sourcePoints(source), grid = S.gridOf({ ...map, spots: [...map.spots, ...points] });
+      const known = S.inTime(points.map((p) => ({ ...p, value: 16, p: 0.5, seconds: 180 })), 300);
+      const plan = S.planSweep(grid, S.prefer(S.fieldOf(map, grid, () => null, { known }), grid, [source]), { start: [100, 50], minutes: 10 });
+      return [S.passes(plan.path, source), plan.minutes, plan.found];""")
+    assert passes and minutes <= 10.01 and 1 < found < 2

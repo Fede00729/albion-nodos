@@ -25,7 +25,53 @@ const QUIET_HOURS = 0.75;         // guess: time since somebody emptied it, alre
 const HERD = 0.5, MOST = 0.9;     // hide comes from animals, which come back whole in 7.5 to 22.5 min; and nothing is sure
 const CELL = 20, STOPS = 120, SHORTLIST = 8, EFFORT = 1.2e6; // how hard it searches (EFFORT: cells looked at, so that a phone can do it)
 
-export const nodeSeconds = (tier) => STOP + (HARVEST[tier] ?? 3) * (CHARGES[tier] ?? 2);
+// Groups of nodes of one material that the in-game minimap marks for 24 hours. The game picks the tier of the
+// small ones (10 nodes, all alike) with these weights; the medium ones (40 nodes) mix three. By map tier.
+export const SOURCE_HOURS = 24;
+export const SMALL_SOURCE = { 5: { 5: 0.83, 4: 0.17 }, 6: { 6: 0.55, 5: 0.28, 4: 0.17 }, 7: { 7: 0.29, 6: 0.63, 5: 0.08 }, 8: { 8: 0.26, 7: 0.26, 6: 0.48 } };
+const MEDIUM_SOURCE = { 5: { 5: 20, 4: 12, 3: 8 }, 6: { 6: 20, 5: 13, 4: 7 }, 7: { 7: 12, 6: 19, 5: 9 }, 8: { 8: 6, 7: 11, 6: 23 } };
+const SPREAD = { small: 22, medium: 65 };                // meters from its center to the last node
+
+/** How many nodes of each tier a group has: {tier: amount}. Small ones of unknown tier give the average. */
+export function sourceNodes(size, mapTier, tier = null) {
+  if (size === "medium") return { ...MEDIUM_SOURCE[mapTier] };
+  return tier ? { [tier]: 10 } : Object.fromEntries(Object.entries(SMALL_SOURCE[mapTier] ?? {}).map(([t, w]) => [t, 10 * w]));
+}
+
+/** Points spread evenly inside a group, to know which part of it a path reveals. */
+export function sourcePoints({ x, z, size }) {
+  const n = size === "medium" ? 40 : 10;
+  return Array.from({ length: n }, (_, i) => { const r = SPREAD[size] * Math.sqrt((i + 0.5) / n), a = i * 2.4; return { x: x + r * Math.cos(a), z: z + r * Math.sin(a) }; });
+}
+
+/** Emptying a big group can take longer than the time there is: counts only the nodes that fit in that many seconds. */
+export function inTime(nodes, seconds) {
+  const work = nodes.reduce((sum, n) => sum + n.p * n.seconds, 0), share = Math.min(1, seconds / (work || 1));
+  return nodes.map((n) => ({ ...n, p: n.p * share }));
+}
+
+/** The same field, but passing by those points comes before anything else (what they have does not change). */
+export function prefer(field, g, points) {
+  const value = field.value.slice(), bonus = value.reduce((a, b) => a + b, 0) || 1;
+  for (const p of points) value[cellAt(g, p.x, p.z)] += bonus;
+  return { ...field, value };
+}
+
+/** Whether a path goes by a point. */
+export const passes = (path, { x, z }, reach = VIEW + CELL) => path.some(([bx, bz], i) => {
+  const [ax, az] = path[Math.max(0, i - 1)], d = (bx - ax) ** 2 + (bz - az) ** 2;
+  const t = d ? Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (z - az) * (bz - az)) / d)) : 0;
+  return Math.hypot(ax + t * (bx - ax) - x, az + t * (bz - az) - z) <= reach;
+});
+
+// Harvest time by how many tiers the tool is above the node (harvestables.xml, the same for every material)
+const TOOL_SPEED = { "-1": 1.5, 0: 1, 1: 0.7, 2: 0.5, 3: 0.35, 4: 0.25 };
+
+/** Seconds to stop and empty a node. tool: its tier, the same as the node if not given; null if it cannot harvest it. */
+export function nodeSeconds(tier, tool = tier) {
+  const speed = TOOL_SPEED[Math.min(4, tool - tier)];
+  return speed ? STOP + (HARVEST[tier] ?? 3) * (CHARGES[tier] ?? 2) * speed : null;
+}
 
 /** Chance that a node nobody logged has something when you go by. T8 ones are usually empty. */
 export const presence = (resource, tier) => (resource === "hide" ? HERD : Math.min(MOST, 1 - Math.exp(-(REGROWTH[tier] ?? 20) * QUIET_HOURS)));
