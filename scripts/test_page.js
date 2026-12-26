@@ -252,6 +252,8 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   check(await p.evaluate(() => document.querySelector('#map canvas').getBoundingClientRect().top + scrollY < innerHeight * 0.75), 'the map is too far down');
   const change = () => p.click('.goal .change');
   await change(); await p.click('.chip:text-is("Matar mamuts T8")'); await p.waitForFunction(() => /mamuts T8a?/.test(document.querySelector('.kpis')?.textContent ?? ''), null, { timeout: 20000 });
+  await p.waitForFunction(() => /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
+  check(!/~0 mamuts/.test(await sweep()) && /no tiene lo que buscás/.test(await sweep()), 'it recommends a map without T8 mammoths to kill T8 mammoths');
   await p.click('.chip:text-is("Recursos")'); await p.click('.chip:text-is("solo T8")'); await p.click('.chip:text-is("mineral")'); await p.click('.chip:text-is("10 min")');
   await p.waitForFunction(() => /nodos con carga/.test(document.querySelector('.kpis')?.textContent ?? '') && /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
   check(Number((await p.locator('.kpi .v').first().textContent()).replace('′', '')) <= 10, 'the route takes longer than the time given');

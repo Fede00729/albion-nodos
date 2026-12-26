@@ -749,13 +749,14 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
 /** Neighboring maps, best first, for the same goal: what you would find in a few minutes, coming in from here. */
 async function suggestNext({ zone, goal, from, portal, next }) {
   const rows = ui.swept.rows ?? [], swept = ui.swept;
+  goal = { ...goal, herd: goal.herd && mammothsAt(zone).includes("common") }; // the same that is being looked for here
   if (!swept.rows) for (const [x, z, name] of maps.exits[zone] ?? []) {
     const info = maps.byName.get(name);
     if (!info?.id) continue;
     const map = await loadDrawing(info.id).catch(() => null), target = map && fieldFor(name, map, goal);
     if (!next.isConnected) return;
     const door = maps.exits[name].find((e) => e[2] === zone);
-    if (!target || !door) { rows.push({ name, info, rate: -1 }); continue; }
+    if (!target || !door || (goal.mode === "hunt" && goal.herd && !target.herd)) { rows.push({ name, info, rate: -1 }); continue; }
     const at = [door[0], door[1]], back = portal && wayBack(portal, name, at);
     const ride = (S.ride(from, [x, z]) + S.LOADING) / 60;
     const plan = S.planSweep(target.grid, target.field, { start: at, minutes: NEXT_MINUTES, worth: goal.mode === "hunt" && !target.herd ? 0 : S.WORTH });
