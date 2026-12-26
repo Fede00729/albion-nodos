@@ -304,8 +304,7 @@ function drawnMap(mode, map, nodes, st, buttons) {
         if (x < x0 || x > x1 || z < z0 || z > z1) return;
         const near = mode === "hunt" ? mammothOptions(ui.zone) : optionsAt(shown, x, z, reach);
         const options = near.length ? near : everyOption(all);
-        const obvious = options.length === 1 || options[0].kind === "common"; // by far the most frequent mammoth
-        st.spot = { x, z, options, unexpected: !near.length, pick: obvious ? options[0] : null };
+        st.spot = { x, z, options, unexpected: !near.length, pick: options.length === 1 ? options[0] : null };
       }
       vibrate(); update(); reveal();
     },
@@ -350,7 +349,7 @@ function spotSheet(mode, st, nodes, buttons, update) {
     ui.ago ? h("p", { class: "when" }, `Se anota como hace ${ui.ago} min`) : null, content);
   if (known) return panel(fullName(known), lastSeen(known), buttons(() => known, known));
   const where = areaOf({ x: spot.x, y: spot.z });
-  return panel(spot.pick ? `${typeName(spot.pick)} ${where}` : `¿Qué hay acá? (${where})`,
+  return panel(spot.pick ? `${typeName(spot.pick)} ${where}` : `${mode === "hunt" ? "¿Qué mamut es?" : "¿Qué hay acá?"} (${where})`,
     spot.pick && mode !== "hunt" ? enchantText(spot.pick.tier) : null,
     spot.unexpected ? h("p", { class: "muted" }, "Según los datos del juego, acá no sale nada. Si lo viste igual, elegí qué es:") : null,
     spot.options.length > 1 ? h("div", { class: "chips wrap" }, spot.options.map((o) =>
@@ -378,7 +377,7 @@ async function nodeAt({ x, z, pick }) {
 
 /** What an entry says, in words. */
 function describeEntry(o, n) {
-  if (n?.resource === "mammoth") return { harvested: o.calf ? "muerto + CRÍA" : "muerto", full: "vivo", empty: "ausente" }[o.state];
+  if (n?.resource === "mammoth") return { harvested: o.calf ? "muerto + CRÍA" : "muerto", full: "vivo", empty: "no estaba" }[o.state];
   return o.state === "harvested" ? `cosechado ${ENC_LABEL[o.enchantment] || ".0"}` : STATE_LABEL[o.state];
 }
 
@@ -499,11 +498,12 @@ function mammothsView() {
     const n = await logObservation(target, "harvested", { enchantment: 0, calf: calf ? 1 : 0, ...fightMinutes() });
     if (n) ui.lastFight = null;
   };
-  const buttons = (target) => h("div", { class: "buttons mammoth" },
+  // "it was not there" only makes sense for a place somebody already marked
+  const buttons = (target, node) => h("div", { class: `buttons mammoth${node.id ? "" : " new"}` },
     h("button", { onclick: () => killed(target, false) }, "Muerto"),
     h("button", { class: "calf", onclick: () => killed(target, true) }, "Muerto + CRÍA"),
     h("button", { onclick: () => logObservation(target, "full") }, "Vivo"),
-    h("button", { onclick: () => logObservation(target, "empty") }, "Ausente"));
+    node.id ? h("button", { onclick: () => logObservation(target, "empty") }, "No está") : null);
   const stopwatch = h("div", { class: "card" }, h("h2", {}, "Cronómetro de pelea"),
     h("div", { class: "row" },
       h("span", { class: "large grow" }, ui.fight ? "peleando…" : ui.lastFight != null ? `${num(ui.lastFight)} min` : "—"),
@@ -530,7 +530,8 @@ function mammothsView() {
     }),
     h("p", { class: "muted" }, `Sale de los archivos del juego${mammothsAt(ui.zone).length ? "" : " (chance base)"}: sube con el peligro del mapa, y con Premium es 1,5 veces mayor. Al lado, lo que les tocó a ustedes.`));
   return [selector, hasMammoths(ui.zone) ? mapCard("hunt", spots, buttons) : null, list, stopwatch, kpis,
-    hasMammoths(ui.zone) && !hasDrawing() ? newNodeForm("mammoth") : null, neighborsCard()];
+    hasMammoths(ui.zone) && !hasDrawing() ? newNodeForm("mammoth") : null, neighborsCard(),
+    h("details", { class: "card" }, h("summary", {}, "¿Qué significa cada botón?"), h("p", { class: "muted" }, "Tocá el mapa donde ves un mamut, elegí cuál es y si está vivo o lo mataste. Queda marcado con un número. Si más tarde volvés a pasar por ese número y no hay nada, tocalo y poné «No está»: con eso se aprende cuánto tarda en volver."))];
 }
 
 // ------------------------------------------------------------------ Route

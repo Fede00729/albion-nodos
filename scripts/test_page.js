@@ -205,7 +205,10 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   await p.click('nav button[data-tab=nodes]'); await find('Sunfang Dawn');
   await p.click('nav button[data-tab=mammoths]'); await p.waitForSelector('#map canvas');
   await canvas.tap({ position: { x: box.width * 0.5, y: box.height * 0.5 } }); await p.waitForTimeout(100);
+  check((await p.locator('.sheet').textContent()).startsWith('¿Qué mamut es?') && await p.locator('.sheet .buttons').count() === 0, 'it guessed which mammoth it was');
+  await p.click('.sheet .chip:text-is("mamut T8")');
   check((await p.locator('.sheet').textContent()).includes('mamut T8 centro'), 'the mammoth was not offered');
+  check(await p.locator('.sheet button:text-is("No está")').count() === 0, 'it offers "not there" at a place that nobody marked');
   await p.locator('.sheet button:text-is("Vivo")').click(); await p.waitForTimeout(300);
   await p.screenshot({ path: 'screenshot_9_mammoth.png', fullPage: true });
   d = await stored();
