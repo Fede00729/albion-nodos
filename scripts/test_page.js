@@ -5,7 +5,7 @@
 const { chromium, devices } = require('playwright');
 
 // Stored values are in English; if one of these shows up, a Spanish label is missing.
-const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guardian|blue|yellow|red|black|full|empty|harvested|killed|alive|absent|route|free|watch|hunt|gathering|now|undefined)\b|_(route|free)/i;
+const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guardian|blue|yellow|red|black|full|empty|harvested|killed|alive|absent|route|free|watch|hunt|gathering|now|undefined|null|NaN)\b|_(route|free)/i;
 
 (async () => {
   const b = await chromium.launch({ channel: process.env.CHANNEL });
@@ -68,11 +68,13 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   const kpi = await p.locator('.kpi .v').allTextContents();
   // hunt route
   await p.click('nav button[data-tab=route]');
-  await p.waitForTimeout(500);
+  await p.waitForTimeout(300);
+  check(await p.locator('text=De esta zona no tengo el dibujo').count() === 1, 'a made-up zone does not say that it has no drawing');
+  await p.click('text=Ronda de mamuts'); await p.waitForTimeout(500);
   await checkSpanish('circuit'); await checkTargets('circuit');
   await p.screenshot({ path: 'screenshot_3_circuit.png', fullPage: true });
   const circuit = await p.locator('.kpi .v').allTextContents();
-  await p.click('text=Ruta de recolección');
+  await p.click('text=Entre mapas');
   await p.waitForTimeout(500);
   await checkSpanish('route'); await checkTargets('route');
   const steps = await p.locator('ol.route li').count();
@@ -177,7 +179,7 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   await p.fill('input[aria-label="Minutos entre Mardale y Roastcorpse Steppe"]', '3.5');
   await p.screenshot({ path: 'screenshot_7_data.png', fullPage: true });
   await p.click('.zone button:text-is("Guardar")'); await p.waitForTimeout(300);
-  check(await p.locator('text=Falta medir el cruce').count() === 0, 'the crossing is still pending after saving it');
+  check(await p.locator('text=Medir un cruce').count() === 0, 'the crossing is still pending after saving it');
   await checkSpanish('real maps');
   // a zone typed in by hand
   await p.click('text=Cargar una zona a mano');
@@ -232,9 +234,45 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   await p.screenshot({ path: 'screenshot_12_message.png' });
   // the calf of another kind does not count as a rate of the common one
   await p.locator('.node.line', { hasText: 'mamut T8' }).click(); await p.locator('.sheet button:text-is("Muerto")').click(); await p.waitForTimeout(300);
-  await p.click('nav button[data-tab=route]'); await p.click('text=Circuito de mamuts'); await p.waitForTimeout(300);
+  await p.click('nav button[data-tab=route]'); await p.click('text=Ronda de mamuts'); await p.waitForTimeout(300);
   const estimate = await p.locator('#app').textContent();
   check(/1 en 2\.000\): ~[\d.]+ h de caza/.test(estimate), `wrong hours per calf: ${estimate.slice(-200)}`);
+  // the route inside a map: from where you are, with nothing logged; then the portal and its clock
+  await p.click('.segmented button:text-is("En este mapa")'); await p.waitForSelector('#map canvas');
+  check(await p.locator('text=Tocá en el mapa dónde estás parado').count() === 1, 'it does not ask where you are');
+  await checkTargets('route inside a map, empty');
+  await p.click('.chip:text-is("Mamuts")'); await p.waitForSelector('#map canvas');
+  await canvas.tap({ position: { x: box.width * 0.45, y: box.height * 0.6 } });
+  await p.waitForFunction(() => /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
+  const sweep = async () => (await p.locator('#app').textContent());
+  check(/del mapa a la vista/.test(await sweep()) && /Seguí las flechas/.test(await sweep()), 'no route to look for the rare mammoths');
+  check(await p.locator('.zone:has-text("Razorrock Ravine")').count() === 1, 'it does not suggest the neighbors');
+  await p.screenshot({ path: 'screenshot_13_sweep_hunt.png', fullPage: true });
+  check(Number((await p.locator('.kpi .v').first().textContent()).replace('′', '')) >= 15, 'it stops looking long before the time is over');
+  check(await p.evaluate(() => document.querySelector('#map canvas').getBoundingClientRect().top + scrollY < innerHeight * 0.75), 'the map is too far down');
+  const change = () => p.click('.goal .change');
+  await change(); await p.click('.chip:text-is("Matar mamuts T8")'); await p.waitForFunction(() => /mamuts T8a?/.test(document.querySelector('.kpis')?.textContent ?? ''), null, { timeout: 20000 });
+  await p.click('.chip:text-is("Recursos")'); await p.click('.chip:text-is("solo T8")'); await p.click('.chip:text-is("mineral")'); await p.click('.chip:text-is("10 min")');
+  await p.waitForFunction(() => /nodos con carga/.test(document.querySelector('.kpis')?.textContent ?? '') && /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
+  check(Number((await p.locator('.kpi .v').first().textContent()).replace('′', '')) <= 10, 'the route takes longer than the time given');
+  await p.click('button:text-is("Sí, caí donde marqué")');
+  check(/Tu portal está en Sunfang Dawn/.test(await sweep()) && /Empezá a volver a las \d\d:\d\d/.test(await sweep()), 'the portal does not say when to go back');
+  await p.waitForFunction(() => /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
+  await checkSpanish('route inside a map'); await checkTargets('route inside a map');
+  await p.screenshot({ path: 'screenshot_14_sweep.png', fullPage: true });
+  await p.locator('.field select').selectOption('start'); await change();
+  await p.waitForFunction(() => document.querySelector('.kpis'), null, { timeout: 20000 });
+  // moving to the next map keeps the portal, and starts at the door you came in
+  await p.waitForFunction(() => /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
+  await p.click('button[aria-label="Ya estoy en Sunfang Approach"]');
+  await p.waitForFunction(() => document.querySelector('.kpis') && /Sunfang Approach → Sunfang Dawn/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
+  await p.screenshot({ path: 'screenshot_15_next.png', fullPage: true });
+  await p.clock.runFor(80 * 60000);
+  if (!await p.locator('.goal[open]').count()) await change();
+  await p.click('.chip:text-is("20 min")'); await p.waitForTimeout(500);
+  check(/Lo acorté|volvé al portal|Volvé ya/.test(await sweep()), 'it does not shorten the route when the portal is closing');
+  await p.click('text=Ya volví / se cerró');
+  await p.click('nav button[data-tab=nodes]'); await find('Sunfang Dawn');
   // a T6 red steppe only has the Aspect, so there is nothing to choose
   await p.click('nav button[data-tab=nodes]'); await find('Roastcorpse Steppe');
   await p.click('nav button[data-tab=mammoths]'); await p.waitForSelector('#map canvas');

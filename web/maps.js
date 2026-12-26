@@ -7,7 +7,7 @@ let cache = null;
 
 /** All the maps. If the file cannot be loaded, the page still works by typing zones in by hand. */
 export async function loadMaps() {
-  try { cache = index(...await Promise.all([getJson("maps.json"), getJson("enchant.json")])); }
+  try { cache = index(...await Promise.all([getJson("maps.json"), getJson("enchant.json"), getJson("travel.json")])); }
   catch (e) { console.warn("No map catalog:", e); cache = index([]); }
   return cache;
 }
@@ -28,8 +28,9 @@ export function loadDrawing(id) {
 /** The drawing if it was already downloaded: redrawing the page must not blink or jump. */
 export const readyDrawing = (id) => ready.get(id);
 
-export function index(maps, enchant = {}) {
-  return { odds: { maps: new Map(maps.map((m) => [m.name, m.enchant])), enchant }, // what model.js calls 'catalog'
+export function index(maps, enchant = {}, exits = {}) {
+  return { exits, // {map: [[x, z, neighbor]...]}, see sweep.js
+           odds: { maps: new Map(maps.map((m) => [m.name, m.enchant])), enchant }, // what model.js calls 'catalog'
            byName: new Map(maps.map((m) => [m.name, m])),
            entries: maps.map((m) => { const p = phonetic(m.name); return { map: m, plain: plain(m.name), phonetic: p, pairs: pairs(p) }; }) };
 }

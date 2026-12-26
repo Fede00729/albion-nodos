@@ -6,6 +6,7 @@ import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 import { backendSupabase, backendDemo } from "./backend.js";
 import { loadMaps, loadDrawing, readyDrawing, searchMaps, resourcesOf, missingCrossings } from "./maps.js";
 import { mapView, fullView, optionsAt, MATERIAL_COLOR } from "./mapview.js";
+import * as S from "./sweep.js";
 
 const RESOURCES = ["wood", "stone", "ore", "fiber", "hide"];
 const COLORS = ["blue", "yellow", "red", "black", "avalon"];
@@ -26,10 +27,15 @@ const ui = {
   editZone: null, // name of the zone being edited in the Datos tab
   map: null,      // see mapState()
   searching: false, // is the map search box open?
+  here: null,     // {zone, x, z}: where you are, for the route inside a map
+  goalOpen: true, // is the choice of what to look for unfolded?
+  path: null,     // {zone, points}: last route worked out, also drawn in the other tabs
+  swept: {},      // {key, plan, rows}: last result of the Ruta tab, so that a redraw does not work it out again
 };
 
 // ------------------------------------------------------------------ helpers
 function readPref(k) { try { return localStorage.getItem("an-" + k); } catch { return null; } }
+const readJson = (k) => { try { return JSON.parse(readPref(k)); } catch { return null; } };
 function writePref(k, v) { try { localStorage.setItem("an-" + k, v); } catch { /* no storage */ } }
 
 /** Creates elements without innerHTML: all text goes in as textContent. */
@@ -204,7 +210,7 @@ function neighborsCard() {
     h("div", { class: "chips wrap" }, neighbors.map((n) => h("button", { class: "chip", onclick: () => goToMap(n) }, n))));
 }
 
-function zoneSelector(onPick, suggested = null, describe = (z) => z) {
+function zoneSelector(onPick, suggested = null, describe = (z) => z, withTime = true) {
   const zones = data.zones.map((z) => z.name);
   if (!zones.includes(ui.zone)) ui.zone = zones[0] || "";
   const recent = [...new Set(data.obs.filter((o) => o.player === me).slice(-80).reverse()
@@ -215,7 +221,7 @@ function zoneSelector(onPick, suggested = null, describe = (z) => z) {
   const ago = h("select", { "aria-label": "Cuándo pasó", class: ui.ago ? "on" : null, onchange: (e) => { ui.ago = Number(e.target.value); render(); } },
     [0, 2, 5, 10, 15, 30].map((m) => h("option", { value: m, selected: m === ui.ago }, m ? `hace ${m} min` : "ahora")));
   return h("div", { class: "card" },
-    h("div", { class: "row" }, sel, ago),
+    h("div", { class: "row" }, sel, withTime ? ago : null),
     h("div", { class: "chips" },
       h("button", { class: "chip", "aria-expanded": String(ui.searching), onclick: () => {
         ui.searching = !ui.searching; render();
@@ -294,7 +300,7 @@ function drawnMap(mode, map, nodes, st, buttons) {
     if (hidden > 0 && room > 0) scrollBy({ top: Math.min(hidden + 8, room), behavior: "smooth" });
   };
   const view = mapView(canvas, map, {
-    state: () => ({ spots: shown, nodes: drawn, view: st.view, selected: st.spot }),
+    state: () => ({ spots: shown, nodes: drawn, view: st.view, selected: st.spot, path: ui.path?.zone === ui.zone ? ui.path.points : null }),
     onView: (v) => { st.view = v; },
     onTap: ({ node, exit, x, z, reach }) => {
       if (exit) return goToMap(exit);
@@ -534,17 +540,243 @@ function mammothsView() {
     h("details", { class: "card" }, h("summary", {}, "¿Qué significa cada botón?"), h("p", { class: "muted" }, "Tocá el mapa donde ves un mamut, elegí cuál es y si está vivo o lo mataste. Queda marcado con un número. Si más tarde volvés a pasar por ese número y no hay nada, tocalo y poné «No está»: con eso se aprende cuánto tarda en volver."))];
 }
 
+// ------------------------------------------------------------------ Route inside a map (sweep.js)
+const TIMES = [10, 20, 30, 45], NEXT_MINUTES = 10, SPARE_MINUTES = 3;
+const goalOf = () => ({ mode: "gathering", skip: [], tier: null, herd: false, enchanted: false, minutes: 20, end: "", ...readJson("sweep") });
+/** Position of the S.A.F.E. Portal you came through, while it lasts: {zone, x, z, at}. */
+function openPortal() {
+  const t = readJson("portal");
+  return t && Date.now() - t.at < S.PORTAL_MINUTES * 60000 ? t : null;
+}
+const portalMinutes = (t) => S.PORTAL_MINUTES - (Date.now() - t.at) / 60000;
+/** Minutes to ride back to the portal from a point; null if there is no way. */
+function wayBack(portal, zone, at) {
+  const t = S.travelTo(maps.exits, zone, at, portal.zone, [portal.x, portal.z]);
+  return t && { ...t, minutes: t.seconds / 60 };
+}
+
+/** From which tier up: the chosen one, or the two best of the map. A map with only lower ones gives its best. */
+const lowestTier = (info, goal) => Math.min(info.tier, goal.tier ?? info.tier - 1);
+/** What a map is worth for a goal: the grid and the field that planSweep needs. null if it has nothing of that. */
+function fieldFor(zone, map, goal) {
+  const info = maps.byName.get(zone), kinds = mammothsAt(zone), grid = S.gridOf(map);
+  if (goal.mode === "hunt") {
+    if (!kinds.length) return null;
+    const herd = goal.herd && kinds.includes("common");
+    const known = !herd ? [] : context("hunt").details(zone).filter(isDrawn).map((n) => ({ x: n.x, z: n.y, value: 1, p: n.p, seconds: M.MINUTES_PER_KILL * 60 }));
+    return { grid, herd, field: S.fieldOf(map, grid, (r, t) => (herd && r === "hide" && t === MAMMOTH_TIER ? { value: 1, p: S.presence(r, t), seconds: M.MINUTES_PER_KILL * 60 } : null), { even: herd ? 0 : 1, known }) };
+  }
+  const lowest = lowestTier(info, goal);
+  const mammoth = (r, t) => r === "hide" && t === MAMMOTH_TIER && kinds.includes("common");
+  const wanted = (r, t) => !goal.skip.includes(r) && t >= lowest && !mammoth(r, t);
+  const enchanted = (t) => { if (!goal.enchanted) return 1; const row = maps.odds.enchant[info.enchant]; return t < M.MIN_ENCHANTED_TIER || !row ? 0 : 1 - (row[t] ?? row["*"])[0]; };
+  const worth = (only) => (r, t) => (wanted(r, t) && (!only || t === only) ? { value: 2 ** (t - 4), p: S.presence(r, t) * enchanted(t), seconds: S.nodeSeconds(t) } : null);
+  const known = context("gathering").details(zone).filter((n) => isDrawn(n) && wanted(n.resource, n.tier))
+    .map((n) => ({ x: n.x, z: n.y, value: 2 ** (n.tier - 4), p: n.p * enchanted(n.tier), seconds: S.nodeSeconds(n.tier) }));
+  const field = S.fieldOf(map, grid, worth(), { known });
+  return field.found.some((x) => x > 0) ? { grid, field } : null;
+}
+
+/** "norte → centro → sur": the parts of the map in the order you go through them. */
+function areasOf(points) {
+  const out = [];
+  for (let i = 1; i < points.length; i++) for (let k = 0; k <= 4; k++) {
+    const [a, b] = [points[i - 1], points[i]], area = areaOf({ x: a[0] + (b[0] - a[0]) * k / 4, y: a[1] + (b[1] - a[1]) * k / 4 });
+    if (out.at(-1) !== area) out.push(area);
+  }
+  return out.filter((a, i) => a !== "centro" || i === 0 || i === out.length - 1 || out.length < 6);
+}
+
+function sweepView(picker) {
+  const selector = zoneSelector(render, null, undefined, false), info = maps.byName.get(ui.zone);
+  if (!hasDrawing()) return [h("div", { class: "card" }, picker, h("p", { class: "muted" }, "De esta zona no tengo el dibujo. Buscá un mapa del juego con «Otro mapa».")), selector];
+  const goal = goalOf(), portal = openPortal(), kinds = mammothsAt(ui.zone);
+  if (goal.mode === "hunt" && !kinds.length) goal.mode = "gathering";
+  const set = (change) => { writePref("sweep", JSON.stringify({ ...goalOf(), mode: goal.mode, ...change })); render(); };
+  if (!ui.here || ui.here.zone !== ui.zone) ui.here = portal?.zone === ui.zone ? { zone: ui.zone, x: portal.x, z: portal.z } : null;
+  const here = ui.here, chip = (text, on, onclick, color) => h("button", { class: "chip", "aria-pressed": String(on), onclick }, color ? h("span", { class: "dot", style: `background:${color}` }) : null, text);
+
+  const materials = info.resources.filter((r) => r !== "mammoth"), hunt = goal.mode === "hunt";
+  const summary = [hunt ? (goal.herd && kinds.includes("common") ? "mamuts T8" : "mamuts raros") : materials.filter((r) => !goal.skip.includes(r)).map((r) => RESOURCE_LABEL[r]).join(", "),
+    hunt ? null : `T${lowestTier(info, goal)}${lowestTier(info, goal) < info.tier ? " o más" : ""}${goal.enchanted ? " encantados" : ""}`, `${goal.minutes} min`].filter(Boolean).join(" · ");
+  const what = h("details", { class: "card goal", open: ui.goalOpen, ontoggle: (e) => { ui.goalOpen = e.target.open; } }, h("summary", {}, h("span", { class: "grow" }, "Buscás: ", h("strong", {}, summary)), h("span", { class: "change" }, "Cambiar")),
+    h("h3", {}, "¿Qué buscás?"),
+    h("div", { class: "chips wrap" }, chip("Recursos", !hunt, () => set({ mode: "gathering" })),
+      kinds.length ? chip("Mamuts", hunt, () => set({ mode: "hunt" })) : h("span", { class: "muted", style: "align-self:center" }, "En este mapa no salen mamuts")),
+    hunt ? (kinds.includes("common") ? h("div", { class: "chips wrap" }, chip("Barrer el mapa por los raros", !goal.herd, () => set({ herd: false })), chip("Matar mamuts T8", goal.herd, () => set({ herd: true }))) : null)
+      : [h("div", { class: "chips wrap" }, materials.map((r) => chip(RESOURCE_LABEL[r], !goal.skip.includes(r), () => {
+          const skip = goal.skip.includes(r) ? goal.skip.filter((x) => x !== r) : [...goal.skip, r];
+          if (materials.every((m) => skip.includes(m))) return toast("Dejá al menos un material");
+          set({ skip });
+        }, MATERIAL_COLOR[r]))),
+        h("div", { class: "chips wrap" }, [0, 1, 2].map((k) => info.tier - k).map((t) => chip(t === info.tier ? `solo T${t}` : `T${t} o más`, lowestTier(info, goal) === t, () => set({ tier: t }))),
+          chip("solo encantados", goal.enchanted, () => set({ enchanted: !goal.enchanted })))],
+    h("h3", {}, "¿Cuántos minutos en este mapa?"),
+    h("div", { class: "chips wrap" }, TIMES.map((m) => chip(`${m} min`, goal.minutes === m, () => set({ minutes: m })))));
+
+  const result = h("div", {}), next = h("div", {}), canvasCard = h("div", { class: "card", id: "map" }, h("div", { class: "drawing-space" }, h("p", { class: "muted" }, "Cargando el mapa…")));
+  const zone = ui.zone;
+  const show = (map) => {
+    const st = mapState(), canvas = h("canvas", { "aria-label": `Recorrido en ${zone}` });
+    st.view ??= fullView(map.bounds);
+    const target = fieldFor(zone, map, goal);
+    const wanted = (s) => (hunt ? kinds.includes("common") && s.resource === "hide" && s.tiers.includes(MAMMOTH_TIER) : !goal.skip.includes(s.resource)
+      && s.tiers.some((t) => t >= lowestTier(info, goal)));
+    const spots = map.spots.filter(wanted).map((s) => (hunt ? { ...s, resource: "mammoth" } : s));
+    const marks = () => [portal?.zone === zone ? { x: portal.x, z: portal.z, text: "portal", color: "#c59bff" } : null,
+      here && !(portal?.zone === zone && portal.x === here.x && portal.z === here.z) ? { x: here.x, z: here.z, text: "vos", color: "#fff" } : null].filter(Boolean);
+    const view = mapView(canvas, map, {
+      state: () => ({ spots, nodes: [], view: st.view, path: ui.path?.zone === zone ? ui.path.points : null, marks: marks() }),
+      onView: (v) => { st.view = v; },
+      onTap: ({ x, z }) => { const [x0, z0, x1, z1] = map.bounds; if (x < x0 || x > x1 || z < z0 || z > z1) return; vibrate(); ui.here = { zone, x, z }; ui.goalOpen = false; render(); },
+    });
+    canvasCard.replaceChildren(h("div", { class: "drawing" }, canvas, h("div", { class: "zoom" },
+      h("button", { class: "btn small", "aria-label": "Acercar", onclick: () => view.zoomAt(1.6) }, "+"),
+      h("button", { class: "btn small", "aria-label": "Alejar", onclick: () => view.zoomAt(1 / 1.6) }, "−"))),
+      h("p", { class: "muted" }, here ? "Tocá otro lugar (o la salida por donde entraste) y se recalcula desde ahí." : h("strong", {}, "Tocá en el mapa dónde estás parado, o la salida por donde entraste.")), result);
+    if (!here || !target) { ui.path = null; view.draw(); if (!target) result.replaceChildren(h("p", { class: "muted" }, "Acá no sale nada de eso. Cambiá lo que buscás.")); return; }
+    const go = () => showSweep({ map, zone, goal, target, here, portal, result, next, view, set });
+    if (ui.swept.key === sweepKey(zone, goal, here, portal)) return go();
+    ui.path = null;
+    result.replaceChildren(h("p", { class: "muted" }, "Armando el recorrido…"));
+    setTimeout(() => { if (canvas.isConnected) go(); }, 30); // lets the page draw first
+  };
+  if (readyDrawing(info.id)) show(readyDrawing(info.id));
+  else loadDrawing(info.id).then(show).catch((e) => { console.warn(e); canvasCard.replaceChildren(h("p", { class: "muted" }, "No pude cargar el dibujo del mapa. Fijate la conexión y recargá.")); });
+  return [h("div", { class: "card" }, picker), selector, what, canvasCard, next, portalCard(portal, here, goal), sweepHelp()];
+}
+
+const timeLeft = (portal, zone, at) => (portal ? portalMinutes(portal) - (wayBack(portal, zone, at)?.minutes ?? 0) - SPARE_MINUTES : Infinity);
+const sweepKey = (zone, goal, here, portal) => JSON.stringify([zone, goal, here, data.obs.length, portal?.zone, Math.floor(Math.min(goal.minutes, timeLeft(portal, zone, [here.x, here.z])))]);
+
+/** Works out the route from where you are, draws it and says what to expect. */
+function showSweep({ map, zone, goal, target, here, portal, result, next, view, set }) {
+  const at = [here.x, here.z], hunt = goal.mode === "hunt", key = sweepKey(zone, goal, here, portal);
+  const minutes = Math.min(goal.minutes, timeLeft(portal, zone, at));
+  if (minutes < 1) { ui.path = null; view.draw(); return result.replaceChildren(h("p", { class: "warn" }, "Ya casi no queda tiempo: volvé al portal ahora.")); }
+  const ends = [["", "donde convenga"], ["start", portal?.zone === zone ? "en el portal" : "donde estoy"], ...map.exits.filter((e) => e[2]).map((e) => [e[2], `en la salida a ${e[2]}`])];
+  const chosen = ends.some(([k]) => k === goal.end) ? goal.end : "", exit = map.exits.find((e) => e[2] === chosen);
+  const end = exit ? [exit[0], exit[1]] : chosen === "start" ? (portal?.zone === zone ? [portal.x, portal.z] : at) : null;
+  if (ui.swept.key !== key) ui.swept = { key, plan: S.planSweep(target.grid, target.field, { start: at, end, minutes }), rows: null };
+  const { plan } = ui.swept;
+  ui.path = { zone, points: plan.path }; view.draw();
+  const km = num(plan.meters / 1000), kpi = (v, l) => h("div", { class: "kpi" }, h("div", { class: "v" }, v), h("div", { class: "l" }, l));
+  const found = Math.round(plan.found), kinds = mammothsAt(zone), late = plan.minutes > minutes + 1;
+  const areas = areasOf(plan.path);
+  result.replaceChildren(...[
+    h("div", { class: "kpis" }, kpi(`${Math.round(plan.minutes)}′`, "de recorrido"), kpi(`${km} km`, "a caballo"),
+      hunt && !target.herd ? kpi(pct(plan.share), "del mapa a la vista") : kpi(`~${found}`, hunt ? "mamuts T8" : goal.enchanted ? "nodos encantados" : "nodos con carga")),
+    minutes < goal.minutes ? h("p", { class: "warn" }, `Lo acorté a ${Math.round(minutes)} min para que llegues al portal.`) : null,
+    late ? h("p", { class: "warn" }, "Ese final queda lejos: solo llegar ya lleva más que el tiempo que pusiste.") : null,
+    h("p", {}, h("strong", {}, "Seguí las flechas"), areas.length > 1 && areas.length < 7 ? `: ${areas.join(" → ")}.` : " desde donde estás."),
+    h("label", { class: "field" }, h("span", {}, "Terminar"), h("select", { onchange: (e) => set({ end: e.target.value }) }, ends.map(([k, t]) => h("option", { value: k, selected: k === chosen }, t)))),
+    hunt && !target.herd ? h("p", { class: "muted" }, kinds.includes("guardian") ? `Buscás el Blanco anciano (2 espadas): si lo matás acá, la cría es ${chanceText(M.MAMMOTHS.guardian[1] * lootAt(zone))}${M.MAMMOTHS.guardian[1] * lootAt(zone) < 1 ? " (segura con Premium)" : ""}. No está siempre: si terminás de barrer y no aparece, pasá a otro mapa.`
+      : "Acá solo sale el Aspecto (1 espada), que da cuero pero no cría.") : null,
+    h("p", { class: "muted" }, "Los números son una estimación y la línea es orientativa: esquivá lo que haya en el medio.")].filter(Boolean));
+  suggestNext({ zone, goal, from: plan.path.at(-1), portal, next });
+}
+
+/** Neighboring maps, best first, for the same goal: what you would find in a few minutes, coming in from here. */
+async function suggestNext({ zone, goal, from, portal, next }) {
+  const rows = ui.swept.rows ?? [], swept = ui.swept;
+  if (!swept.rows) for (const [x, z, name] of maps.exits[zone] ?? []) {
+    const info = maps.byName.get(name);
+    if (!info?.id) continue;
+    const map = await loadDrawing(info.id).catch(() => null), target = map && fieldFor(name, map, goal);
+    if (!next.isConnected) return;
+    const door = maps.exits[name].find((e) => e[2] === zone);
+    if (!target || !door) { rows.push({ name, info, rate: -1 }); continue; }
+    const at = [door[0], door[1]], back = portal && wayBack(portal, name, at);
+    const ride = (S.ride(from, [x, z]) + S.LOADING) / 60;
+    const plan = S.planSweep(target.grid, target.field, { start: at, minutes: NEXT_MINUTES });
+    const calves = goal.mode === "hunt" && !target.herd ? plan.share * (mammothsAt(name).includes("guardian") ? lootAt(name) : 0.01) : plan.value;
+    rows.push({ name, info, at, ride, plan, back, rate: calves / (ride + NEXT_MINUTES), lower: goal.mode !== "hunt" && goal.tier > info.tier, late: portal && portalMinutes(portal) - ride - (back?.minutes ?? Infinity) < SPARE_MINUTES + 5 });
+    await new Promise((r) => setTimeout(r)); // keeps the page responsive between maps
+  }
+  if (!next.isConnected || !rows.length) return;
+  swept.rows = rows;
+  rows.sort((a, b) => !!a.late - !!b.late || !!a.lower - !!b.lower || b.rate - a.rate);
+  const about = (r) => (r.rate < 0 ? "no tiene lo que buscás" : r.late ? "no te da el tiempo para volver al portal"
+    : `a ~${Math.max(1, Math.round(r.ride))} min · en 10 min: ${goal.mode === "hunt" && !goal.herd ? `${pct(r.plan.share)} del mapa${mammothsAt(r.name).includes("guardian") ? "" : ", pero solo sale el Aspecto"}` : `~${Math.round(r.plan.found)} ${goal.mode === "hunt" ? "mamuts" : `nodos${r.lower ? `, pero solo hasta T${r.info.tier}` : ""}`}`}`);
+  next.replaceChildren(h("div", { class: "card" }, h("h2", {}, "Después, ¿a qué mapa?"),
+    rows.map((r, i) => h("div", { class: "row zone" }, h("div", { class: "grow" }, h("strong", {}, r.name), i === 0 && r.rate > 0 && !r.late ? h("span", { class: "tag" }, "el mejor") : null,
+      h("div", { class: "muted" }, `${describeMap(r.info)} · ${about(r)}`)),
+      h("button", { class: "btn small", "aria-label": `Ya estoy en ${r.name}`, onclick: () => { if (r.at) ui.here = { zone: r.name, x: r.at[0], z: r.at[1] }; goToMap(r.name); } }, "Ya estoy ahí")))));
+}
+
+function portalCard(portal, here, goal) {
+  if (portal) {
+    const at = here ?? (ui.zone === portal.zone ? portal : null), back = at && wayBack(portal, ui.zone, [at.x, at.z]), left = portalMinutes(portal);
+    const leave = back && new Date(Date.now() + (left - back.minutes - SPARE_MINUTES) * 60000);
+    return h("div", { class: "card portal" }, h("div", { class: "head" }, h("h2", {}, "Portal seguro"), h("span", { class: `p ${left > 30 ? "high" : left > 12 ? "medium" : "low"}` }, `${Math.floor(left)} min`)),
+      h("p", {}, `Tu portal está en ${portal.zone} y se cierra a las ${clock(portal.at + S.PORTAL_MINUTES * 60000)}.`),
+      back ? h("p", {}, h("strong", {}, leave > new Date() ? `Empezá a volver a las ${clock(leave)}. ` : "¡Volvé ya! "), `Son ~${Math.max(1, Math.round(back.minutes))} min${back.maps.length > 1 ? `: ${back.maps.join(" → ")}` : " por este mapa"}.`)
+        : ui.zone === portal.zone || here ? null : h("p", { class: "muted" }, "Tocá en el mapa dónde estás y te digo cuánto tardás en volver."),
+      h("p", { class: "muted" }, "Se pierde si sacás cosas de un banco o cofre, si te pasan algo por intercambio o si entrás a una ciudad o hideout."),
+      h("button", { class: "btn", onclick: () => { writePref("portal", "null"); render(); } }, "Ya volví / se cerró"));
+  }
+  if (maps.byName.get(ui.zone)?.color !== "black") return portalCities(goal);
+  return h("div", { class: "card portal" }, h("h2", {}, "¿Caíste con el portal seguro?"),
+    h("p", { class: "muted" }, "Te da 90 minutos para volver por el mismo lugar. Marcá dónde caíste y te aviso cuándo pegar la vuelta."),
+    h("button", { class: "btn primary", disabled: !here, onclick: () => { writePref("portal", JSON.stringify({ zone: ui.zone, x: here.x, z: here.z, at: Date.now() })); render(); } }, here ? "Sí, caí donde marqué" : "Primero tocá el mapa"),
+    portalCities(goal, true));
+}
+
+/** Which city to leave from: of the 43 maps its portal can send you to, how many have what you want. */
+function portalCities(goal, inside = false) {
+  const cities = [...new Set([...maps.byName.values()].map((m) => m.portal).filter(Boolean))].sort();
+  const hunt = goal.mode === "hunt", lookFor = RESOURCES.filter((r) => !goal.skip.includes(r) && maps.byName.get(ui.zone)?.resources.includes(r));
+  const rows = cities.map((city) => { const all = [...maps.byName.values()].filter((m) => m.portal === city), count = (f) => all.filter(f).length;
+    return { city, total: all.length, a: hunt ? count((m) => m.mammoths?.includes("guardian")) : count((m) => m.tier >= 7 && lookFor.some((r) => m.resources.includes(r))), b: hunt ? count((m) => m.mammoths?.includes("common")) : count((m) => m.tier === 8 && lookFor.some((r) => m.resources.includes(r))) }; })
+    .sort((x, y) => y.a - x.a || y.b - x.b);
+  const names = lookFor.map((r) => RESOURCE_LABEL[r]).join(" o ");
+  const body = [h("summary", {}, "¿Desde qué ciudad conviene usar el portal?"),
+    h("p", { class: "muted" }, `El portal te manda a uno de 43 mapas, al azar. De esos, cuántos tienen ${hunt ? "Blanco anciano posible (y mamuts T8)" : `${names} en T7 o T8 (y cuántos son T8)`}:`),
+    ...rows.map((r) => h("div", { class: "odds" }, h("span", { class: "grow" }, r.city), h("strong", {}, `${r.a} (${r.b})`)))];
+  return h("details", inside ? { style: "margin-top:10px" } : { class: "card" }, body);
+}
+
+function sweepHelp() {
+  return h("details", { class: "card" }, h("summary", {}, "¿Cómo arma el recorrido?"),
+    h("p", { class: "muted" }, "Los archivos del juego dicen en qué lugares de cada mapa puede salir cada recurso y cuántos nodos reparte. Con eso calcula qué zonas del mapa tienen más por encontrar, y busca el camino que más muestra en los minutos que tenés, contando lo que tardás en andar y en cosechar."),
+    h("p", { class: "muted" }, "No sabe dónde hay nodos llenos en este momento: eso cambia y depende de quién pasó antes. Los que ustedes anotan sí los tiene en cuenta, así que mejora a medida que anotan."),
+    h("p", { class: "muted" }, "El recorrido queda dibujado también en las pestañas Nodos y Mamuts, para ir anotando mientras lo seguís."));
+}
+
 // ------------------------------------------------------------------ Route
+/** Measured crossings, and an estimate for the pairs of maps that nobody timed (exits and distances are known). */
+function allConnections() {
+  const measured = new Set(data.connections.map((c) => `${c.zone_a}|${c.zone_b}`)), known = data.zones.map((z) => z.name).filter((z) => maps.exits[z]);
+  const ways = new Map(), out = [...data.connections];
+  for (const a of known) {
+    const reach = S.travelFrom(maps.exits, a, [0, 0]);
+    for (const b of known) {
+      const w = reach.get(b);
+      if (a === b || !w || measured.has(`${a}|${b}`) || measured.has(`${b}|${a}`)) continue;
+      out.push({ zone_a: a, zone_b: b, minutes: w.seconds / 60 }); ways.set(`${a}|${b}`, w.maps.slice(1, -1));
+    }
+  }
+  return { connections: out, ways };
+}
+
 function routeView() {
   if (!data.zones.length) return noZonesCard();
-  const network = M.graph(data.zones, data.connections);
-  const mode = readPref("route-mode") || "hunt";
+  const mode = readPref("route-mode") || "map";
+  const about = { map: "Por dónde ir adentro del mapa donde estás. No hace falta haber anotado nada.",
+    hunt: "Una ronda entre mapas para repetir: la que mata más mamuts T8 por hora. Usa solo los mamuts que ustedes anotaron.",
+    gathering: "Qué mapas visitar y en qué orden, según los nodos que ustedes anotaron y cuáles ya deberían haber vuelto." };
+  const { connections, ways } = mode === "map" ? { connections: [], ways: new Map() } : allConnections();
+  const network = M.graph(data.zones, connections);
+  /** Maps you cross on the way, also inside the estimated stretches. */
+  const between = (leg) => leg.flatMap((z, i) => (i ? [...(ways.get(`${leg[i - 1]}|${z}`) ?? []), z] : [])).slice(0, -1);
   const field = (label, control) => h("label", { class: "field" }, h("span", {}, label), control);
   const zoneLink = (z) => h("button", { class: "link", "aria-label": `Abrir ${z}`, onclick: () => { ui.zone = z; writePref("zone", z); goTo(mode === "hunt" ? "mammoths" : "nodes"); } }, z);
   const chances = (nodes, name) => h("div", { class: "chances" }, nodes.map((n) => h("span", {}, `${name(n)} `, h("b", { class: probClass(n.p) }, pct(n.p)))));
   const picker = h("div", { class: "segmented" },
-    [["hunt", "Circuito de mamuts"], ["gathering", "Ruta de recolección"]].map(([m, t]) =>
+    [["map", "En este mapa"], ["hunt", "Ronda de mamuts"], ["gathering", "Entre mapas"]].map(([m, t]) =>
       h("button", { "aria-pressed": String(m === mode), onclick: () => { writePref("route-mode", m); render(); } }, t)));
+  const head = [picker, h("p", { class: "muted" }, about[mode])];
+  if (mode === "map") return sweepView(head);
   const start = h("select", { "aria-label": "Zona de salida", onchange: () => recompute() }, data.zones.map((z) => h("option", { value: z.name, selected: z.name === ui.zone }, z.name)));
   const output = h("div", {});
   let controls, recompute;
@@ -554,7 +786,7 @@ function routeView() {
       ui.lap = Number(lap.value) || 90;
       const ctx = context("hunt");
       const c = M.circuit(ctx, network, start.value, ui.lap);
-      if (!c.zones.length) return output.replaceChildren(h("p", { class: "muted" }, "No hay mamuts T8 al alcance. Anotá dónde los viste (pestaña Mamuts) y cuánto tardás entre mapas (pestaña Datos)."));
+      if (!c.zones.length) return output.replaceChildren(h("p", { class: "muted" }, "Todavía no hay mamuts T8 anotados cerca. Marcá en la pestaña Mamuts dónde los viste. Mientras tanto, usá «En este mapa»."));
       const s = mammothStats();
       const p = s.rate?.[0] || null; // 0 while no common one dropped a calf, even if another kind did
       const chance = p ?? M.MAMMOTHS.common[1] * c.zones.reduce((sum, z) => sum + lootAt(z), 0) / c.zones.length;
@@ -564,7 +796,7 @@ function routeView() {
           h("div", { class: "kpi" }, h("div", { class: "v" }, num(c.kills_per_lap)), h("div", { class: "l" }, "mamuts por vuelta")),
           h("div", { class: "kpi" }, h("div", { class: "v" }, num(c.kills_per_h)), h("div", { class: "l" }, "mamuts por hora"))),
         h("ol", { class: "route" }, c.zones.map((z, i) => {
-          const via = c.legs[i].slice(1, -1);
+          const via = between(c.legs[i]);
           return h("li", {}, zoneLink(z), via.length ? h("div", { class: "muted" }, `pasando por ${via.join(" → ")}`) : null,
             chances(ctx.details(z), nodeName));
         }), h("li", { class: "muted" }, `volver a ${start.value} y repetir`)),
@@ -580,9 +812,9 @@ function routeView() {
       ui.routeMin = Number(min.value) || 60; ui.roundTrip = roundTrip.checked;
       const ctx = context("gathering");
       const plan = M.planRoute(ctx, network, start.value, ui.routeMin, { roundTrip: ui.roundTrip });
-      if (!plan.stops.length) return output.replaceChildren(h("p", { class: "muted" }, "Nada entra en ese tiempo. Probá con más minutos, o anotá cuánto tardás entre mapas (pestaña Datos)."));
+      if (!plan.stops.length) return output.replaceChildren(h("p", { class: "muted" }, "Nada entra en ese tiempo. Probá con más minutos, o usá «En este mapa»."));
       output.replaceChildren(h("ol", { class: "route" }, plan.stops.map(([z, arrival, v, dur], i) => {
-        const via = plan.legs[i].slice(1, -1);
+        const via = between(plan.legs[i]);
         const top = ctx.details(z, arrival).filter((n) => n.p >= 0.3).slice(0, 6);
         return h("li", {}, zoneLink(z), h("div", { class: "muted" }, `llegás a los ${num(arrival, 0)} min · te lleva ~${num(dur, 0)} min · ${num(v)} puntos`),
           via.length ? h("div", { class: "muted" }, `pasando por ${via.join(" → ")}`) : null,
@@ -593,7 +825,8 @@ function routeView() {
     controls = h("div", { class: "fields" }, field("Salís de", start), field("Tenés (min)", min), h("label", { class: "check" }, roundTrip, "Terminar donde empecé"));
     compute();
   }
-  return [h("div", { class: "card" }, picker, controls, output)];
+  return [h("div", { class: "card" }, head, controls, output,
+    ways.size ? h("p", { class: "muted" }, "Los cruces entre mapas que no midieron están estimados por la distancia.") : null)];
 }
 
 // ------------------------------------------------------------------ Data
@@ -648,8 +881,8 @@ const MAX_CROSSINGS = 6; // so that the list does not take over the screen
 function crossingsToTime() {
   const missing = missingCrossings(maps, data.zones, data.connections, ui.zone);
   if (!missing.length) return null;
-  return h("div", { class: "card" }, h("h2", {}, "Falta medir el cruce"),
-    h("p", { class: "muted" }, "Estos mapas se tocan. Anotá cuántos minutos tardás, montado, de portal a portal: lo usa la pestaña Ruta."),
+  return h("div", { class: "card" }, h("h2", {}, "Medir un cruce (opcional)"),
+    h("p", { class: "muted" }, "Estos mapas se tocan. La pestaña Ruta estima cuánto tardás; si anotás los minutos reales, usa esos."),
     missing.slice(0, MAX_CROSSINGS).map(([a, b]) => {
       const mins = h("input", { type: "number", min: 0.5, step: 0.5, placeholder: "min", style: "width:80px", "aria-label": `Minutos entre ${a} y ${b}` });
       return h("div", { class: "row zone" }, h("div", { class: "grow" }, `${a} ↔ ${b}`), mins,

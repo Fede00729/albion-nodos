@@ -75,7 +75,28 @@ export function placeLabels(items, width, height) {
   });
 }
 
-/** state(): {spots, nodes: [{id, x, y, number, color, resource}], view, selected: {x, z} | null}
+/** The route: a line with arrows, so that it is clear which way to go. */
+function drawPath(c, points) {
+  if (points.length < 2) return;
+  c.lineJoin = c.lineCap = "round";
+  for (const [width, color] of [[7, "rgba(12,16,22,.85)"], [3.5, "#5ff0ff"]]) {
+    c.beginPath(); for (const q of points) c.lineTo(...q);
+    c.lineWidth = width; c.strokeStyle = color; c.stroke();
+  }
+  let next = 26;
+  for (let i = 1; i < points.length; i++) {
+    const [ax, ay] = points[i - 1], [bx, by] = points[i], d = Math.hypot(bx - ax, by - ay), a = Math.atan2(by - ay, bx - ax);
+    for (; next < d; next += 52) {
+      c.save(); c.translate(ax + (bx - ax) * next / d, ay + (by - ay) * next / d); c.rotate(a);
+      c.beginPath(); c.moveTo(7, 0); c.lineTo(-5, -6); c.lineTo(-5, 6); c.closePath();
+      c.fillStyle = "#5ff0ff"; c.fill(); c.lineWidth = 1.5; c.strokeStyle = "#0c1016"; c.stroke(); c.restore();
+    }
+    next -= d;
+  }
+}
+
+/** state(): {spots, nodes: [{id, x, y, number, color, resource}], view, selected: {x, z} | null,
+ *            path: [[x, z]...] | null, marks: [{x, z, text, color}]}
  *  onTap({node} | {exit} | {x, z, reach}); onView(view) after zooming or moving. */
 export function mapView(canvas, map, { state, onTap, onView }) {
   const pointers = new Map();
@@ -85,7 +106,7 @@ export function mapView(canvas, map, { state, onTap, onView }) {
   function draw() {
     const w = canvas.clientWidth;
     if (!w) return;
-    const { spots, nodes, selected } = state(), p = project(), dpr = window.devicePixelRatio || 1;
+    const { spots, nodes, selected, path, marks = [] } = state(), p = project(), dpr = window.devicePixelRatio || 1;
     canvas.width = w * dpr; canvas.height = p.height * dpr;
     const c = canvas.getContext("2d");
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -104,6 +125,7 @@ export function mapView(canvas, map, { state, onTap, onView }) {
     c.globalAlpha = 0.8; c.strokeStyle = "#f3d77a"; c.lineWidth = Math.max(1.5, w / 260); c.lineCap = "round"; c.beginPath();
     for (const [ax, az, bx, bz] of map.roads) { c.moveTo(...p.toScreen(ax, az)); c.lineTo(...p.toScreen(bx, bz)); }
     c.stroke(); c.restore();
+    if (path) drawPath(c, path.map(([x, z]) => p.toScreen(x, z)));
     c.font = "600 12px system-ui, sans-serif"; c.textBaseline = "middle";
     const exits = map.exits.map(([ex, ez, name]) => [...p.toScreen(ex, ez), name]);
     const labels = placeLabels(exits.map(([x, y, name]) => ({ x, y, width: name ? c.measureText(name).width : 0 })), w, p.height);
@@ -120,6 +142,11 @@ export function mapView(canvas, map, { state, onTap, onView }) {
       c.beginPath(); c.arc(x, y, 11, 0, 7); c.fillStyle = n.color; c.fill();
       c.lineWidth = 3; c.strokeStyle = MATERIAL_COLOR[n.resource]; c.stroke();
       c.fillStyle = "#fff"; c.fillText(n.number, x, y + 0.5);
+    }
+    for (const m of marks) {
+      const [x, y] = p.toScreen(m.x, m.z), wide = c.measureText(m.text).width / 2 + 8;
+      c.beginPath(); c.roundRect(x - wide, y - 11, wide * 2, 22, 11); c.fillStyle = m.color; c.fill(); c.lineWidth = 2; c.strokeStyle = "#0c1016"; c.stroke();
+      c.fillStyle = "#0c1016"; c.fillText(m.text, x, y + 0.5);
     }
     if (selected) {
       const [x, y] = p.toScreen(selected.x, selected.z);
@@ -148,7 +175,7 @@ export function mapView(canvas, map, { state, onTap, onView }) {
     const node = nearest(state().nodes, (n) => [n.x, n.y], NODE_REACH);
     if (node) return onTap({ node });
     const exit = nearest(map.exits.filter((e) => e[2]), (e) => e, EXIT_REACH);
-    if (exit) return onTap({ exit: exit[2] });
+    if (exit) return onTap({ exit: exit[2], x: exit[0], z: exit[1] });
     const [x, z] = p.toMap(px, py);
     onTap({ x: Math.round(x), z: Math.round(z), reach: SPOT_REACH / p.scale });
   }
