@@ -255,6 +255,20 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   await p.click('.chip:text-is("Recursos")'); await p.click('.chip:text-is("solo T8")'); await p.click('.chip:text-is("mineral")'); await p.click('.chip:text-is("10 min")');
   await p.waitForFunction(() => /nodos con carga/.test(document.querySelector('.kpis')?.textContent ?? '') && /a qué mapa/.test(document.querySelector('#app').textContent), null, { timeout: 20000 });
   check(Number((await p.locator('.kpi .v').first().textContent()).replace('′', '')) <= 10, 'the route takes longer than the time given');
+  // a group of nodes marked on the in-game minimap: which place, which icon, which tier; then the route goes by
+  await change(); await p.click('.sources button'); await p.waitForSelector('.marking');
+  await checkTargets('marking a source'); await p.screenshot({ path: 'screenshot_17_marking.png' });
+  await canvas.tap({ position: { x: box.width * 0.75, y: box.height * 0.5 } }); await p.waitForSelector('.marking .chip');
+  await p.click('.marking .chip:text-is("cuero")'); await checkTargets('choosing the source'); await checkSpanish('choosing the source');
+  await p.screenshot({ path: 'screenshot_18_choosing.png' });
+  await p.click('.marking .chip:text-is("T8 (mamuts)")');
+  await p.waitForFunction(() => document.querySelector('.kpis') && /mamuts T8/.test(document.querySelector('.sources').textContent), null, { timeout: 20000 });
+  await p.screenshot({ path: 'screenshot_19_source.png', fullPage: true });
+  check(!/no entra lo que marcaste/.test(await sweep()), 'the route does not pass by the marked source');
+  check(await p.evaluate(() => JSON.parse(localStorage.getItem(Object.keys(localStorage).find((k) => k.endsWith('sources'))))['Sunfang Dawn'].length) === 1, 'the source was not saved');
+  await p.click('.sources button:text-is("Quitar")'); await p.waitForFunction(() => document.querySelector('.kpis'), null, { timeout: 20000 });
+  check(await p.locator('.sources .row').count() === 0, 'the source cannot be taken out');
+  await change();
   // the end of the route can be the portal without having marked it before
   const ending = p.locator('.field select');
   await ending.selectOption('portal');
@@ -263,6 +277,14 @@ const STORED = /\b(wood|stone|ore|fiber|hide|mammoth|common|ancient|aspect|guard
   check(await ending.locator('option[value=portal]').count() === 0, 'it offers to mark a portal that is already marked');
   check(/Si salís ahora, estás en el portal a las \d\d:\d\d/.test(await sweep()), 'it does not say when you are back at the portal');
   // staying for a short while is fine: the 90 minutes are only the limit
+  if (!await p.locator('.goal[open]').count()) await change();
+  // a better tool empties nodes faster, so more fit in the same time; one two tiers below cannot
+  const nodesFound = async () => parseInt((await p.locator('.kpi .v').nth(2).textContent()).replace('~', ''));
+  const waitRoute = () => p.waitForFunction(() => document.querySelector('.kpis') || /Con esa herramienta no se puede/.test(document.querySelector('#map').textContent), null, { timeout: 20000 });
+  await p.click('.chip:text-is("herramienta T6")'); await waitRoute();
+  check(/Con esa herramienta no se puede/.test(await sweep()), 'it plans a route that the tool cannot do');
+  await p.click('.chip:text-is("herramienta T7")'); await waitRoute(); const slow = await nodesFound();
+  await p.click('.chip:text-is("del tier del nodo")'); await waitRoute(); check(await nodesFound() >= slow, 'a worse tool finds more');
   await p.click('.chip:text-is("5 min")'); await p.waitForFunction(() => parseInt(document.querySelector('.kpis .v')?.textContent) <= 5, null, { timeout: 20000 });
   await checkTargets('a short route'); await p.screenshot({ path: 'screenshot_16_portal_end.png', fullPage: true });
   await p.click('.chip:text-is("10 min")'); await p.waitForFunction(() => parseInt(document.querySelector('.kpis .v')?.textContent) > 5, null, { timeout: 20000 });

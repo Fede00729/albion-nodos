@@ -542,7 +542,7 @@ function mammothsView() {
 
 // ------------------------------------------------------------------ Route inside a map (sweep.js)
 const TIMES = [5, 10, 20, 30, 45], NEXT_MINUTES = 10, SPARE_MINUTES = 3;
-const goalOf = () => ({ mode: "gathering", skip: [], tier: null, herd: false, enchanted: false, minutes: 20, end: "", ...readJson("sweep") });
+const goalOf = () => ({ mode: "gathering", skip: [], tier: null, herd: false, enchanted: false, minutes: 20, end: "", tool: null, ...readJson("sweep") });
 /** Position of the S.A.F.E. Portal you came through, while it lasts: {zone, x, z, at}. */
 function openPortal() {
   const t = readJson("portal");
@@ -558,22 +558,46 @@ function wayBack(portal, zone, at) {
 
 /** From which tier up: the chosen one, or the two best of the map. A map with only lower ones gives its best. */
 const lowestTier = (info, goal) => Math.min(info.tier, goal.tier ?? info.tier - 1);
+/** Groups of nodes somebody saw marked on the in-game minimap, while they last: [{x, z, size, resource, tier, at}]. */
+const sourcesAt = (zone) => (readJson("sources")?.[zone] ?? []).filter((s) => Date.now() - s.at < S.SOURCE_HOURS * 3600000);
+const saveSources = (zone, list) => writePref("sources", JSON.stringify({ ...readJson("sources"), [zone]: list }));
+/** On steppes, T8 hide is the mammoth. */
+const isHerd = (zone, s) => s.resource === "hide" && s.tier === MAMMOTH_TIER && s.size === "small" && maps.byName.get(zone).biome === "steppe";
+const sourceName = (zone, s) => (isHerd(zone, s) ? "mamuts T8" : `${RESOURCE_LABEL[s.resource]}${s.tier && s.size === "small" ? ` T${s.tier}` : ""}`);
+const SOURCE_TIME = 0.5; // share of the minutes to spend in the marked groups; the rest is for getting there and back
+/** Their nodes as the route planner wants them. worth(source, tier): {value, p, seconds}, or null to ignore that tier. */
+function sourceField(zone, minutes, worth) {
+  const sources = sourcesAt(zone);
+  return sources.flatMap((s) => {
+    const nodes = S.sourceNodes(s.size, maps.byName.get(zone).tier, s.tier), points = S.sourcePoints(s);
+    return S.inTime(Object.entries(nodes).flatMap(([tier, n]) => { const w = worth(s, Number(tier)); return w ? points.map((p) => ({ ...p, ...w, p: w.p * n / points.length })) : []; }), minutes * 60 * SOURCE_TIME / sources.length);
+  });
+}
+
+/** Which marked groups the route has to pass by. herd: killing common mammoths; false: looking for the rare ones. */
+const wantedSources = (zone, herd) => (herd === false ? [] : sourcesAt(zone).filter((s) => !herd || (s.resource === "hide" && s.tier === MAMMOTH_TIER)));
+
 /** What a map is worth for a goal: the grid and the field that planSweep needs. null if it has nothing of that. */
 function fieldFor(zone, map, goal) {
-  const info = maps.byName.get(zone), kinds = mammothsAt(zone), grid = S.gridOf(map);
+  const info = maps.byName.get(zone), kinds = mammothsAt(zone), 
+    grid = S.gridOf({ ...map, spots: [...map.spots, ...sourcesAt(zone).flatMap(S.sourcePoints)] });
   if (goal.mode === "hunt") {
     if (!kinds.length) return null;
     const herd = goal.herd && kinds.includes("common");
-    const known = !herd ? [] : context("hunt").details(zone).filter(isDrawn).map((n) => ({ x: n.x, z: n.y, value: 1, p: n.p, seconds: M.MINUTES_PER_KILL * 60 }));
+    const known = !herd ? [] : context("hunt").details(zone).filter(isDrawn).map((n) => ({ x: n.x, z: n.y, value: 1, p: n.p, seconds: M.MINUTES_PER_KILL * 60 })).concat(sourceField(zone, goal.minutes, (s, t) => (s.resource === "hide" && t === MAMMOTH_TIER ? { value: 1, p: S.presence("hide", t), seconds: M.MINUTES_PER_KILL * 60 } : null)));
     return { grid, herd, field: S.fieldOf(map, grid, (r, t) => (herd && r === "hide" && t === MAMMOTH_TIER ? { value: 1, p: S.presence(r, t), seconds: M.MINUTES_PER_KILL * 60 } : null), { even: herd ? 0 : 1, known }) };
   }
   const lowest = lowestTier(info, goal);
   const mammoth = (r, t) => r === "hide" && t === MAMMOTH_TIER && kinds.includes("common");
-  const wanted = (r, t) => !goal.skip.includes(r) && t >= lowest && !mammoth(r, t);
+  const seconds = (t) => S.nodeSeconds(t, goal.tool ?? t); // null: that tool cannot harvest it
+  const wanted = (r, t) => !goal.skip.includes(r) && t >= lowest && seconds(t) !== null && !mammoth(r, t);
   const enchanted = (t) => { if (!goal.enchanted) return 1; const row = maps.odds.enchant[info.enchant]; return t < M.MIN_ENCHANTED_TIER || !row ? 0 : 1 - (row[t] ?? row["*"])[0]; };
-  const worth = (only) => (r, t) => (wanted(r, t) && (!only || t === only) ? { value: 2 ** (t - 4), p: S.presence(r, t) * enchanted(t), seconds: S.nodeSeconds(t) } : null);
+  const worth = (only) => (r, t) => (wanted(r, t) && (!only || t === only) ? { value: 2 ** (t - 4), p: S.presence(r, t) * enchanted(t), seconds: seconds(t) } : null);
   const known = context("gathering").details(zone).filter((n) => isDrawn(n) && wanted(n.resource, n.tier))
-    .map((n) => ({ x: n.x, z: n.y, value: 2 ** (n.tier - 4), p: n.p * enchanted(n.tier), seconds: S.nodeSeconds(n.tier) }));
+    .map((n) => ({ x: n.x, z: n.y, value: 2 ** (n.tier - 4), p: n.p * enchanted(n.tier), seconds: seconds(n.tier) }))
+    // somebody marked them, so they count even if that material or tier was not being looked for
+    .concat(sourceField(zone, goal.minutes, (s, t) => (seconds(t) !== null && (s.size === "small" || t >= lowest)
+      ? { value: 2 ** (t - 4), p: S.presence(s.resource, t) * enchanted(t), seconds: isHerd(zone, { ...s, tier: t, size: "small" }) ? M.MINUTES_PER_KILL * 60 : seconds(t) } : null)));
   const field = S.fieldOf(map, grid, worth(), { known });
   return field.found.some((x) => x > 0) ? { grid, field } : null;
 }
@@ -599,7 +623,7 @@ function sweepView(picker) {
 
   const materials = info.resources.filter((r) => r !== "mammoth"), hunt = goal.mode === "hunt";
   const summary = [hunt ? (goal.herd && kinds.includes("common") ? "mamuts T8" : "mamuts raros") : materials.filter((r) => !goal.skip.includes(r)).map((r) => RESOURCE_LABEL[r]).join(", "),
-    hunt ? null : `T${lowestTier(info, goal)}${lowestTier(info, goal) < info.tier ? " o más" : ""}${goal.enchanted ? " encantados" : ""}`, `${goal.minutes} min`].filter(Boolean).join(" · ");
+    hunt ? null : `T${lowestTier(info, goal)}${lowestTier(info, goal) < info.tier ? " o más" : ""}${goal.enchanted ? " encantados" : ""}`, !hunt && goal.tool ? `herramienta T${goal.tool}` : null, `${goal.minutes} min`].filter(Boolean).join(" · ");
   const what = h("details", { class: "card goal", open: ui.goalOpen, ontoggle: (e) => { ui.goalOpen = e.target.open; } }, h("summary", {}, h("span", { class: "grow" }, "Buscás: ", h("strong", {}, summary)), h("span", { class: "change" }, "Cambiar")),
     h("h3", {}, "¿Qué buscás?"),
     h("div", { class: "chips wrap" }, chip("Recursos", !hunt, () => set({ mode: "gathering" })),
@@ -612,11 +636,15 @@ function sweepView(picker) {
         }, MATERIAL_COLOR[r]))),
         h("div", { class: "chips wrap" }, [0, 1, 2].map((k) => info.tier - k).map((t) => chip(t === info.tier ? `solo T${t}` : `T${t} o más`, lowestTier(info, goal) === t, () => set({ tier: t }))),
           chip("solo encantados", goal.enchanted, () => set({ enchanted: !goal.enchanted })))],
+    hunt ? null : [h("h3", {}, "¿Qué herramienta llevás?"), h("div", { class: "chips wrap" },
+      chip("del tier del nodo", !goal.tool, () => set({ tool: null })), [8, 7, 6, 5].map((t) => chip(`herramienta T${t}`, goal.tool === t, () => set({ tool: t }))))],
     h("h3", {}, "¿Cuántos minutos en este mapa?"),
     h("div", { class: "chips wrap" }, TIMES.map((m) => chip(`${m} min`, goal.minutes === m, () => set({ minutes: m })))));
 
   const result = h("div", {}), next = h("div", {}), canvasCard = h("div", { class: "card", id: "map" }, h("div", { class: "drawing-space" }, h("p", { class: "muted" }, "Cargando el mapa…")));
-  const zone = ui.zone;
+  const zone = ui.zone, sources = sourcesAt(zone), rare = hunt && !(goal.herd && kinds.includes("common"));
+  if (ui.marking?.zone !== zone || rare) ui.marking = null;
+  const marking = ui.marking;
   const show = (map) => {
     const st = mapState(), canvas = h("canvas", { "aria-label": `Recorrido en ${zone}` });
     st.view ??= fullView(map.bounds);
@@ -624,18 +652,27 @@ function sweepView(picker) {
     const wanted = (s) => (hunt ? kinds.includes("common") && s.resource === "hide" && s.tiers.includes(MAMMOTH_TIER) : !goal.skip.includes(s.resource)
       && s.tiers.some((t) => t >= lowestTier(info, goal)));
     const spots = map.spots.filter(wanted).map((s) => (hunt ? { ...s, resource: "mammoth" } : s));
-    const marks = () => [portal?.zone === zone ? { x: portal.x, z: portal.z, text: "portal", color: "#c59bff" } : null,
+    const free = map.sources.filter(([x, z]) => !sources.some((s) => s.x === x && s.z === z));
+    const marks = () => [...sources.map((s) => ({ x: s.x, z: s.z, text: sourceName(zone, s), color: MATERIAL_COLOR[s.resource] })),
+      ...(marking ? (marking.at ? [marking.at] : free).map(([x, z]) => ({ x, z, text: "?", color: "#5ff0ff" })) : []), portal?.zone === zone ? { x: portal.x, z: portal.z, text: "portal", color: "#c59bff" } : null,
       here && !(portal?.zone === zone && portal.x === here.x && portal.z === here.z) ? { x: here.x, z: here.z, text: "vos", color: "#fff" } : null].filter(Boolean);
     const view = mapView(canvas, map, {
-      state: () => ({ spots, nodes: [], view: st.view, path: ui.path?.zone === zone ? ui.path.points : null, marks: marks() }),
+      state: () => ({ spots, nodes: [], view: st.view, path: ui.path?.zone === zone && !marking ? ui.path.points : null, marks: marks() }),
       onView: (v) => { st.view = v; },
-      onTap: ({ x, z }) => { const [x0, z0, x1, z1] = map.bounds; if (x < x0 || x > x1 || z < z0 || z > z1) return; vibrate(); ui.here = { zone, x, z }; ui.goalOpen = false; render(); },
+      onTap: ({ x, z }) => {
+        if (marking) { // the closest of the possible places
+          vibrate(); marking.at = [...free].sort((a, b) => Math.hypot(a[0] - x, a[1] - z) - Math.hypot(b[0] - x, b[1] - z))[0]; return render();
+        }
+        const [x0, z0, x1, z1] = map.bounds; if (x < x0 || x > x1 || z < z0 || z > z1) return; vibrate(); ui.here = { zone, x, z }; ui.goalOpen = false; render();
+      },
     });
-    canvasCard.replaceChildren(h("div", { class: "drawing" }, canvas, h("div", { class: "zoom" },
+    canvasCard.replaceChildren(...[h("div", { class: "drawing" }, canvas, h("div", { class: "zoom" },
       h("button", { class: "btn small", "aria-label": "Acercar", onclick: () => view.zoomAt(1.6) }, "+"),
       h("button", { class: "btn small", "aria-label": "Alejar", onclick: () => view.zoomAt(1 / 1.6) }, "−"))),
-      h("p", { class: "muted" }, here ? "Tocá otro lugar (o la salida por donde entraste) y se recalcula desde ahí." : h("strong", {}, "Tocá en el mapa dónde estás parado, o la salida por donde entraste.")), result);
-    if (!here || !target) { ui.path = null; view.draw(); if (!target) result.replaceChildren(h("p", { class: "muted" }, "Acá no sale nada de eso. Cambiá lo que buscás.")); return; }
+      marking ? markingPanel(zone, marking, materials) : h("p", { class: "muted" }, here ? "Tocá otro lugar (o la salida por donde entraste) y se recalcula desde ahí." : h("strong", {}, "Tocá en el mapa dónde estás parado, o la salida por donde entraste.")),
+      !marking && !rare && map.sources.length ? sourceList(zone, sources, free) : null, marking ? null : result].filter(Boolean));
+    if (marking) return view.draw();
+    if (!here || !target) { ui.path = null; view.draw(); if (!target) result.replaceChildren(h("p", { class: "muted" }, !hunt && goal.tool && goal.tool < lowestTier(info, goal) - 1 ? "Con esa herramienta no se puede: llega hasta un tier más que el suyo." : "Acá no sale nada de eso. Cambiá lo que buscás.")); return; }
     const go = () => showSweep({ map, zone, goal, target, here, portal, result, next, view, set });
     if (ui.swept.key === sweepKey(zone, goal, here, portal)) return go();
     ui.path = null;
@@ -647,8 +684,31 @@ function sweepView(picker) {
   return [h("div", { class: "card" }, picker), selector, what, canvasCard, next, portalCard(portal, here, goal), sweepHelp()];
 }
 
+/** Two taps to say what the minimap shows: which place, and which icon. */
+function markingPanel(zone, marking, materials) {
+  const cancel = h("button", { class: "btn small", onclick: () => { ui.marking = null; render(); } }, "Cancelar");
+  if (!marking.at) return h("div", { class: "marking" }, h("p", {}, h("strong", {}, "Mirá el minimapa del juego: "), "¿en cuál de estos lugares hay un ícono de recurso? Tocalo en el dibujo."), cancel);
+  const [x, z, size] = marking.at, info = maps.byName.get(zone);
+  const save = (tier) => { saveSources(zone, [...sourcesAt(zone), { x, z, size, resource: marking.resource, tier, at: Date.now() }]); ui.marking = null; render(); toast("Punto de recurso marcado"); };
+  const choose = (r) => { marking.resource = r; if (size === "medium") save(info.tier); else render(); };
+  const steppe = info.biome === "steppe", tiers = Object.keys(S.SMALL_SOURCE[info.tier] ?? {}).map(Number).sort((a, b) => b - a);
+  return h("div", { class: "marking" }, h("p", {}, h("strong", {}, "¿Qué ícono es?"), size === "medium" ? " Este lugar es de los grandes: 40 nodos." : " Son 10 nodos juntos."),
+    h("div", { class: "chips wrap" }, materials.map((r) => h("button", { class: "chip", "aria-pressed": String(marking.resource === r), onclick: () => choose(r) }, h("span", { class: "dot", style: `background:${MATERIAL_COLOR[r]}` }), RESOURCE_LABEL[r]))),
+    marking.resource ? [h("p", {}, h("strong", {}, "¿De qué tier?")), h("div", { class: "chips wrap" },
+      tiers.map((t) => h("button", { class: "chip", onclick: () => save(t) }, steppe && marking.resource === "hide" && t === MAMMOTH_TIER ? "T8 (mamuts)" : `T${t}`)),
+      h("button", { class: "chip", onclick: () => save(null) }, "no sé"))] : null, cancel);
+}
+
+/** The marked groups, and the way to mark another one. */
+function sourceList(zone, sources, free) {
+  return h("div", { class: "sources" }, sources.map((s) => h("div", { class: "row" }, h("span", { class: "dot", style: `background:${MATERIAL_COLOR[s.resource]}` }),
+      h("div", { class: "grow" }, h("strong", {}, sourceName(zone, s)), h("div", { class: "muted", "data-source": `${s.x},${s.z}` }, `${s.size === "medium" ? "40 nodos" : "10 nodos"} · marcado ${agoText(new Date(s.at).toISOString())}`)),
+      h("button", { class: "btn small", "aria-label": `Quitar ${sourceName(zone, s)}`, onclick: () => { saveSources(zone, sources.filter((o) => o !== s)); render(); } }, "Quitar"))),
+    free.length ? h("button", { class: "btn small", onclick: () => { ui.marking = { zone }; ui.goalOpen = false; render(); } }, "¿Ves un ícono de recurso en el minimapa? Marcalo") : null);
+}
+
 const timeLeft = (portal, zone, at) => (portal ? portalMinutes(portal) - (wayBack(portal, zone, at)?.minutes ?? 0) - SPARE_MINUTES : Infinity);
-const sweepKey = (zone, goal, here, portal) => JSON.stringify([zone, goal, here, data.obs.length, portal?.zone, Math.floor(Math.min(goal.minutes, timeLeft(portal, zone, [here.x, here.z])))]);
+const sweepKey = (zone, goal, here, portal) => JSON.stringify([zone, goal, here, data.obs.length, sourcesAt(zone), portal?.zone, Math.floor(Math.min(goal.minutes, timeLeft(portal, zone, [here.x, here.z])))]);
 
 /** Works out the route from where you are, draws it and says what to expect. */
 function showSweep({ map, zone, goal, target, here, portal, result, next, view, set }) {
@@ -660,8 +720,9 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
     ...(!portal && maps.byName.get(zone).color === "black" ? [["portal", "en el portal seguro (caí donde dice «vos»)"]] : []), ...map.exits.filter((e) => e[2]).map((e) => [e[2], `en la salida a ${e[2]}`])];
   const chosen = ends.some(([k]) => k === goal.end) ? goal.end : "", exit = map.exits.find((e) => e[2] === chosen);
   const end = exit ? [exit[0], exit[1]] : chosen === "start" ? (portal?.zone === zone ? [portal.x, portal.z] : at) : null;
-  if (ui.swept.key !== key) ui.swept = { key, plan: S.planSweep(target.grid, target.field, { start: at, end, minutes }), rows: null };
+  if (ui.swept.key !== key) ui.swept = { key, plan: S.planSweep(target.grid, S.prefer(target.field, target.grid, wantedSources(zone, target.herd)), { start: at, end, minutes }), rows: null };
   const { plan } = ui.swept;
+  const missed = wantedSources(zone, target.herd).filter((s) => !S.passes(plan.path, s)).map((s) => sourceName(zone, s));
   ui.path = { zone, points: plan.path }; view.draw();
   const km = num(plan.meters / 1000), kpi = (v, l) => h("div", { class: "kpi" }, h("div", { class: "v" }, v), h("div", { class: "l" }, l));
   const found = Math.round(plan.found), kinds = mammothsAt(zone), late = plan.minutes > minutes + 1;
@@ -671,6 +732,7 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
       hunt && !target.herd ? kpi(pct(plan.share), "del mapa a la vista") : kpi(`~${found}`, hunt ? "mamuts T8" : goal.enchanted ? "nodos encantados" : "nodos con carga")),
     minutes < goal.minutes ? h("p", { class: "warn" }, `Lo acorté a ${Math.round(minutes)} min para que llegues al portal.`) : null,
     toPortal && !late ? h("p", {}, "Si salís ahora, ", h("strong", {}, `estás en el portal a las ${clock(Date.now() + plan.minutes * 60000)}`), ".") : null,
+    missed.length ? h("p", { class: "warn" }, `En ${goal.minutes} min no entra lo que marcaste (${missed.join(", ")}). Elegí más tiempo para pasar por ahí.`) : null,
     late ? h("p", { class: "warn" }, "Ese final queda lejos: solo llegar ya lleva más que el tiempo que pusiste.") : null,
     h("p", {}, h("strong", {}, "Seguí las flechas"), areas.length > 1 && areas.length < 7 ? `: ${areas.join(" → ")}.` : " desde donde estás."),
     h("label", { class: "field" }, h("span", {}, "Terminar"), h("select", { onchange: (e) => {
@@ -747,6 +809,7 @@ function sweepHelp() {
   return h("details", { class: "card" }, h("summary", {}, "¿Cómo arma el recorrido?"),
     h("p", { class: "muted" }, "Los archivos del juego dicen en qué lugares de cada mapa puede salir cada recurso y cuántos nodos reparte. Con eso calcula qué zonas del mapa tienen más por encontrar, y busca el camino que más muestra en los minutos que tenés, contando lo que tardás en andar y en cosechar."),
     h("p", { class: "muted" }, "No sabe dónde hay nodos llenos en este momento: eso cambia y depende de quién pasó antes. Los que ustedes anotan sí los tiene en cuenta, así que mejora a medida que anotan."),
+    h("p", { class: "muted" }, "En mapas amarillos, rojos y negros, el minimapa del juego a veces marca con un ícono un grupo de nodos juntos del mismo recurso, que dura 24 horas. La página no lo puede ver: si lo marcás, el recorrido pasa por ahí si te da el tiempo. Queda guardado solo en este dispositivo."),
     h("p", { class: "muted" }, "El recorrido queda dibujado también en las pestañas Nodos y Mamuts, para ir anotando mientras lo seguís."));
 }
 
