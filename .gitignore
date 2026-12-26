@@ -17,3 +17,6 @@ screenshot_*.png
 .DS_Store
 # Written by a VS Code extension, with paths from this machine
 .vscode/mcp.json
+
+# Reference projects, kept only on this machine
+references/
