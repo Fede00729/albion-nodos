@@ -79,19 +79,30 @@ export function placeLabels(items, width, height) {
 function drawPath(c, points) {
   if (points.length < 2) return;
   c.lineJoin = c.lineCap = "round";
-  for (const [width, color] of [[7, "rgba(12,16,22,.85)"], [3.5, "#5ff0ff"]]) {
-    c.beginPath(); for (const q of points) c.lineTo(...q);
-    c.lineWidth = width; c.strokeStyle = color; c.stroke();
+  const length = points.slice(1).reduce((sum, [x, y], i) => sum + Math.hypot(x - points[i][0], y - points[i][1]), 0) || 1;
+  const color = (part) => `hsl(${185 - 150 * part} 95% 66%)`; // from cyan, where you start, to orange, where it ends
+  c.beginPath(); for (const q of points) c.lineTo(...q);
+  c.lineWidth = 6; c.strokeStyle = "rgba(12,16,22,.85)"; c.stroke();
+  c.lineWidth = 3;
+  let gone = 0;
+  for (let i = 1; i < points.length; i++) {
+    const [ax, ay] = points[i - 1], [bx, by] = points[i], d = Math.hypot(bx - ax, by - ay), pieces = Math.max(1, Math.ceil(d / 20));
+    for (let k = 0; k < pieces; k++) {
+      c.beginPath(); c.moveTo(ax + (bx - ax) * k / pieces, ay + (by - ay) * k / pieces); c.lineTo(ax + (bx - ax) * (k + 1) / pieces, ay + (by - ay) * (k + 1) / pieces);
+      c.strokeStyle = color((gone + d * (k + 0.5) / pieces) / length); c.stroke();
+    }
+    gone += d;
   }
-  let next = 26;
+  const every = Math.max(60, length / 24);
+  let next = every / 2; gone = 0;
   for (let i = 1; i < points.length; i++) {
     const [ax, ay] = points[i - 1], [bx, by] = points[i], d = Math.hypot(bx - ax, by - ay), a = Math.atan2(by - ay, bx - ax);
-    for (; next < d; next += 52) {
+    for (; next < d; next += every) {
       c.save(); c.translate(ax + (bx - ax) * next / d, ay + (by - ay) * next / d); c.rotate(a);
       c.beginPath(); c.moveTo(7, 0); c.lineTo(-5, -6); c.lineTo(-5, 6); c.closePath();
-      c.fillStyle = "#5ff0ff"; c.fill(); c.lineWidth = 1.5; c.strokeStyle = "#0c1016"; c.stroke(); c.restore();
+      c.fillStyle = color((gone + next) / length); c.fill(); c.lineWidth = 1.5; c.strokeStyle = "#0c1016"; c.stroke(); c.restore();
     }
-    next -= d;
+    next -= d; gone += d;
   }
 }
 

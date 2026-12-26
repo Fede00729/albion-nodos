@@ -133,3 +133,28 @@ def test_a_group_too_big_for_the_time_is_not_left_out():
       const plan = S.planSweep(grid, S.prefer(S.fieldOf(map, grid, () => null, { known }), grid, [source]), { start: [100, 50], minutes: 10 });
       return [S.passes(plan.path, source), plan.minutes, plan.found];""")
     assert passes and minutes <= 10.01 and 1 < found < 2
+
+
+@needs_node
+def test_does_not_cross_the_whole_map_for_almost_nothing():
+    # with 30 minutes for the few T8 ore nodes, it went up and down the empty parts of the map
+    short, long, everything = run("""const f = S.fieldOf(map, g, (r, t) => (r === "ore" && t === 8 ? { value: 16, p: S.presence(r, t), seconds: S.nodeSeconds(t) } : null));
+      const at = [-220, -150], go = (minutes, worth) => S.planSweep(g, f, { start: at, end: at, minutes, worth });
+      return [go(20, S.WORTH), go(45, S.WORTH), go(45, 0)];""")
+    assert long["minutes"] < 15 and long["meters"] < everything["meters"] / 2
+    assert long["found"] > 0.93 * everything["found"] and long["found"] == pytest.approx(short["found"], rel=0.02)
+
+
+@needs_node
+def test_short_visit_to_a_rich_map_uses_the_time():
+    # anywhere near the door there was more than five minutes of work, so nothing fitted and it stayed still
+    r = run("""const out = [];
+      for (const name of ["Whitebank Cross", "Drytop Pillars", "Gravemound Hills"]) {
+        const row = read("maps.json").find((m) => m.name === name), there = decode(read(`maps/${row.id}.json`)), grid = S.gridOf(there), door = there.exits.find((e) => e[2]);
+        const f = S.fieldOf(there, grid, (r, t) => (t >= row.tier - 1 ? { value: 2 ** (t - 4), p: S.presence(r, t), seconds: S.nodeSeconds(t) } : null));
+        const p = S.planSweep(grid, f, { start: [door[0], door[1]], end: [door[0], door[1]], minutes: 5, worth: S.WORTH });
+        out.push([p.minutes, p.found, p.meters]);
+      }
+      return out;""")
+    for minutes, found, meters in r:
+        assert 3.5 < minutes <= 5.01 and found > 2 and meters > 50

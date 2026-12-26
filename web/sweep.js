@@ -23,6 +23,7 @@ const CHARGES = { 4: 2, 5: 2.5, 6: 2.5, 7: 4, 8: 5 };    // average guess: half 
 const REGROWTH = { 4: 19.5, 5: 6.5, 6: 1.02, 7: 0.27, 8: 0.215 };
 const QUIET_HOURS = 0.75;         // guess: time since somebody emptied it, already slowed down by the zone's activity
 const HERD = 0.5, MOST = 0.9;     // hide comes from animals, which come back whole in 7.5 to 22.5 min; and nothing is sure
+export const WORTH = 0.35;         // a detour has to give at least this part of what the route gives per minute; if not, better go to another map
 const CELL = 20, STOPS = 120, SHORTLIST = 8, EFFORT = 1.2e6; // how hard it searches (EFFORT: cells looked at, so that a phone can do it)
 
 // Groups of nodes of one material that the in-game minimap marks for 24 hours. The game picks the tier of the
@@ -54,7 +55,7 @@ export function inTime(nodes, seconds) {
 export function prefer(field, g, points) {
   const value = field.value.slice(), bonus = value.reduce((a, b) => a + b, 0) || 1;
   for (const p of points) value[cellAt(g, p.x, p.z)] += bonus;
-  return { ...field, value };
+  return { ...field, value, plain: field.value };
 }
 
 /** Whether a path goes by a point. */
@@ -144,8 +145,23 @@ function zigzags(g, view) {
 }
 
 /** Best way to go around a map in 'minutes'. start, end: [x, z]; without end, it finishes wherever it is best.
+ *  worth: stops before the time is over when what is left gives less than this part of the average (see WORTH).
+ *  With 0 it uses all the time, also trying to go up and down the whole map: for what can be anywhere.
  *  Returns {path: [[x, z]...], minutes, meters, value, found, share: part of the value of the map it reveals}. */
-export function planSweep(g, field, { start, end = null, minutes, view = VIEW }) {
+export function planSweep(g, field, options) {
+  let best = plan(g, field, options);
+  // Where there is a lot, emptying everything in sight of a single place takes longer than a short visit, and
+  // nothing fits. Then take only a part of what you see: half, a quarter...
+  for (let part = 0.5; part > 0.05 && best.minutes < options.minutes * 0.85 && best.share < 0.5; part /= 2) {
+    const scaled = plan(g, { ...field, ...Object.fromEntries(["value", "seconds", "found", ...(field.plain ? ["plain"] : [])].map((k) => [k, field[k].map((v) => v * part)])) }, options);
+    if (scaled.value <= best.value) continue;
+    best = { ...scaled, share: scaled.share * part };
+  }
+  return best;
+}
+
+function plan(g, field, { start, end = null, minutes, view = VIEW, worth = 0 }) {
+  const plain = field.plain ?? field.value;
   const budget = minutes * 60, rand = random(7), size = g.open.length;
   const disc = [];
   const r = Math.ceil(view / CELL);
@@ -196,15 +212,15 @@ export function planSweep(g, field, { start, end = null, minutes, view = VIEW })
   };
 
   const seen = new Uint16Array(size); // how many legs reveal each cell
-  let path, riding, harvesting, value, effort = 0;
+  let path, riding, harvesting, value, usual, effort = 0; // usual: the value without the preferred places
   const count = (l, step) => {
     effort += l.cells.length;
     for (const k of l.cells) {
-      if (step > 0 ? !seen[k]++ : !--seen[k]) { value += step * field.value[k]; harvesting += step * field.seconds[k]; }
+      if (step > 0 ? !seen[k]++ : !--seen[k]) { value += step * field.value[k]; usual += step * plain[k]; harvesting += step * field.seconds[k]; }
     }
     riding += step * l.seconds;
   };
-  const load = (p) => { seen.fill(0); riding = harvesting = value = 0; path = [...p]; for (let i = 1; i < path.length; i++) count(leg(path[i - 1], path[i]), 1); if (path.length === 1) count(leg(path[0], path[0]), 1); };
+  const load = (p) => { seen.fill(0); riding = harvesting = value = usual = 0; path = [...p]; for (let i = 1; i < path.length; i++) count(leg(path[i - 1], path[i]), 1); if (path.length === 1) count(leg(path[0], path[0]), 1); };
   const total = () => riding + harvesting;
   const swap = (from, to, back) => { // replaces the stretch between two positions, keeping it only if it fits
     const [a, b] = [path[from], path[to]];
@@ -238,7 +254,7 @@ export function planSweep(g, field, { start, end = null, minutes, view = VIEW })
         let gain = 0, work = 0;
         for (const l of [leg(path[i], c), ...(path[i + 1] === undefined ? [] : [leg(c, path[i + 1])])]) for (const k of l.cells) if (!seen[k]) { gain += field.value[k]; work += field.seconds[k]; }
         const rate = gain / (Math.max(0, extra) + work + 1);
-        if (rate > bestRate && total() + extra + work <= budget) { bestRate = rate; best = [i, c]; }
+        if (rate > bestRate && rate >= worth * usual / (total() || 1) && total() + extra + work <= budget) { bestRate = rate; best = [i, c]; }
       }
       if (!best) return;
       swap(best[0], best[0] + 1, [best[1]]); used.add(best[1]);
@@ -270,7 +286,7 @@ export function planSweep(g, field, { start, end = null, minutes, view = VIEW })
   // Taking stops out can also add time: the direct way may go by nodes that the detour skipped
   const improves = () => value > best.value + 1e-12 && total() <= Math.max(budget, best.total);
   // When what you look for can be anywhere, going up and down in strips is hard to beat: try that too
-  for (const strips of zigzags(g, view)) {
+  for (const strips of worth ? [] : zigzags(g, view)) {
     const first = points.length, stops = [];
     for (const q of strips) { points.push(q); discs.push(discOf(q)); stops.push(points.length - 1); }
     load(end ? [0, 1] : [0]);

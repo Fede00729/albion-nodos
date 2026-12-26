@@ -712,7 +712,7 @@ const sweepKey = (zone, goal, here, portal) => JSON.stringify([zone, goal, here,
 
 /** Works out the route from where you are, draws it and says what to expect. */
 function showSweep({ map, zone, goal, target, here, portal, result, next, view, set }) {
-  const at = [here.x, here.z], hunt = goal.mode === "hunt", key = sweepKey(zone, goal, here, portal);
+  const at = [here.x, here.z], hunt = goal.mode === "hunt", key = sweepKey(zone, goal, here, portal), rare = hunt && !target.herd;
   const minutes = Math.min(goal.minutes, timeLeft(portal, zone, at));
   if (minutes < 1) { ui.path = null; view.draw(); return result.replaceChildren(h("p", { class: "warn" }, "Ya casi no queda tiempo: volvé al portal ahora.")); }
   const ends = [["", "donde convenga"], ["start", portal?.zone === zone ? "en el portal" : "donde estoy"],
@@ -720,8 +720,8 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
     ...(!portal && maps.byName.get(zone).color === "black" ? [["portal", "en el portal seguro (caí donde dice «vos»)"]] : []), ...map.exits.filter((e) => e[2]).map((e) => [e[2], `en la salida a ${e[2]}`])];
   const chosen = ends.some(([k]) => k === goal.end) ? goal.end : "", exit = map.exits.find((e) => e[2] === chosen);
   const end = exit ? [exit[0], exit[1]] : chosen === "start" ? (portal?.zone === zone ? [portal.x, portal.z] : at) : null;
-  if (ui.swept.key !== key) ui.swept = { key, plan: S.planSweep(target.grid, S.prefer(target.field, target.grid, wantedSources(zone, target.herd)), { start: at, end, minutes }), rows: null };
-  const { plan } = ui.swept;
+  if (ui.swept.key !== key) ui.swept = { key, plan: S.planSweep(target.grid, S.prefer(target.field, target.grid, wantedSources(zone, target.herd)), { start: at, end, minutes, worth: rare ? 0 : S.WORTH }), rows: null };
+  const { plan } = ui.swept, spare = !rare && plan.minutes < minutes - 3;
   const missed = wantedSources(zone, target.herd).filter((s) => !S.passes(plan.path, s)).map((s) => sourceName(zone, s));
   ui.path = { zone, points: plan.path }; view.draw();
   const km = num(plan.meters / 1000), kpi = (v, l) => h("div", { class: "kpi" }, h("div", { class: "v" }, v), h("div", { class: "l" }, l));
@@ -732,9 +732,10 @@ function showSweep({ map, zone, goal, target, here, portal, result, next, view, 
       hunt && !target.herd ? kpi(pct(plan.share), "del mapa a la vista") : kpi(`~${found}`, hunt ? "mamuts T8" : goal.enchanted ? "nodos encantados" : "nodos con carga")),
     minutes < goal.minutes ? h("p", { class: "warn" }, `Lo acorté a ${Math.round(minutes)} min para que llegues al portal.`) : null,
     toPortal && !late ? h("p", {}, "Si salís ahora, ", h("strong", {}, `estás en el portal a las ${clock(Date.now() + plan.minutes * 60000)}`), ".") : null,
+    spare ? h("p", {}, h("strong", {}, `Con ${Math.max(1, Math.round(plan.minutes))} min alcanza. `), "Lo que queda en este mapa rinde poco para lo que buscás: conviene seguir en otro.") : null,
     missed.length ? h("p", { class: "warn" }, `En ${goal.minutes} min no entra lo que marcaste (${missed.join(", ")}). Elegí más tiempo para pasar por ahí.`) : null,
     late ? h("p", { class: "warn" }, "Ese final queda lejos: solo llegar ya lleva más que el tiempo que pusiste.") : null,
-    h("p", {}, h("strong", {}, "Seguí las flechas"), areas.length > 1 && areas.length < 7 ? `: ${areas.join(" → ")}.` : " desde donde estás."),
+    h("p", {}, h("strong", {}, "Seguí las flechas"), areas.length > 1 && areas.length < 7 ? `: ${areas.join(" → ")}.` : " desde donde estás.", " La línea empieza celeste y termina naranja."),
     h("label", { class: "field" }, h("span", {}, "Terminar"), h("select", { onchange: (e) => {
       if (e.target.value !== "portal") return set({ end: e.target.value });
       markPortal(here); set({ end: "start" }); toast("Portal marcado: el recorrido termina ahí");
@@ -757,9 +758,9 @@ async function suggestNext({ zone, goal, from, portal, next }) {
     if (!target || !door) { rows.push({ name, info, rate: -1 }); continue; }
     const at = [door[0], door[1]], back = portal && wayBack(portal, name, at);
     const ride = (S.ride(from, [x, z]) + S.LOADING) / 60;
-    const plan = S.planSweep(target.grid, target.field, { start: at, minutes: NEXT_MINUTES });
+    const plan = S.planSweep(target.grid, target.field, { start: at, minutes: NEXT_MINUTES, worth: goal.mode === "hunt" && !target.herd ? 0 : S.WORTH });
     const calves = goal.mode === "hunt" && !target.herd ? plan.share * (mammothsAt(name).includes("guardian") ? lootAt(name) : 0.01) : plan.value;
-    rows.push({ name, info, at, ride, plan, back, rate: calves / (ride + NEXT_MINUTES), lower: goal.mode !== "hunt" && goal.tier > info.tier, late: portal && portalMinutes(portal) - ride - (back?.minutes ?? Infinity) < SPARE_MINUTES + 5 });
+    rows.push({ name, info, at, ride, plan, back, rate: calves / (ride + (goal.mode === "hunt" && !target.herd ? NEXT_MINUTES : plan.minutes)), lower: goal.mode !== "hunt" && goal.tier > info.tier, late: portal && portalMinutes(portal) - ride - (back?.minutes ?? Infinity) < SPARE_MINUTES + 5 });
     await new Promise((r) => setTimeout(r)); // keeps the page responsive between maps
   }
   if (!next.isConnected || !rows.length) return;

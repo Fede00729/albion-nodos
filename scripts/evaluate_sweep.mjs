@@ -76,9 +76,9 @@ for (const [goal, chanceOf] of Object.entries(goals).filter(([g]) => !process.ar
     const info = pick(drawn), map = decode(read(`maps/${info.id}.json`)), g = S.gridOf(map), s = pick(map.spots), start = [s.x, s.z];
     const chance = chanceOf(info), minutes = chance ? [10, 20, 30][m % 3] : [5, 10, 15][m % 3];
     const f = !chance ? S.fieldOf(map, g, () => null, { even: 1 }) : S.fieldOf(map, g, (r, tier) => (chance(r, tier) ? { value: 1, p: chance(r, tier), seconds: S.nodeSeconds(tier) } : null));
-    const t0 = performance.now(), plan = S.planSweep(g, f, { start, minutes });
+    const t0 = performance.now(), plan = S.planSweep(g, f, { start, minutes, worth: chance ? S.WORTH : 0 });
     slowest = Math.max(slowest, performance.now() - t0); promised.push(chance ? plan.found : plan.share);
-    const again = (at, left, been) => { const rest = S.planSweep(g, S.without(f, g, been), { start: at, minutes: left / 60 }); return rest.path.length > 1 ? rest.path : null; };
+    const again = (at, left, been) => { const rest = S.planSweep(g, S.without(f, g, been), { start: at, minutes: left / 60, worth: chance ? S.WORTH : 0 }); return rest.path.length > 1 ? rest.path : null; };
     const paths = { planned: plan.path };
     for (const [name, make] of Object.entries(others)) paths[name] = make(map, g, start, f);
     for (let w = 0; w < worlds; w++) for (const [situation, how] of Object.entries(situations)) {
