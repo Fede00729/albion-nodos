@@ -6,7 +6,8 @@ and which maps touch. It holds no gameplay data (times and sightings are still l
 Source: the game files published in https://github.com/ao-data/ao-bin-dumps. Only a part is needed:
   git clone --depth 1 --filter=blob:none --sparse https://github.com/ao-data/ao-bin-dumps.git /tmp/dumps
   cd /tmp/dumps && git sparse-checkout set --no-cone '/cluster/*.xml' /templates/GREEN/ /templates/RED/ \\
-      /templates/DEAD/ /templates/NONE/ /resourcedistpresets.xml /rareresourcedistribution.xml
+      /templates/DEAD/ /templates/NONE/ /resourcedistpresets.xml /rareresourcedistribution.xml \\
+      /outlandsteleportationportals.xml
 Usage: python scripts/build_maps.py /tmp/dumps
 
 How it finds what can appear in each spot:
@@ -39,6 +40,7 @@ GRID_ORIGIN, GRID_COLUMNS = -600, 200  # covers every map: -600 to 600 on both a
 MAMMOTH_TIER = 8   # on steppes, the T8 hide is the mammoth (T8_MOB_HIDE_STEPPE_MAMMOTH)
 RARE_TIER = 6      # lowest map tier with T6 mammoths
 GUARDIAN_BIOMES = ("forest", "steppe", "swamp")
+PORTAL_CITY = {"0301": "Thetford", "1301": "Lymhurst", "2301": "Bridgewatch", "3301": "Martlock", "4301": "Fort Sterling"}
 # What creatures drop is multiplied by the danger of the map (ClusterDangerBonusTypes in gamedata.xml:
 # globalmoblootfactor x moblootfactor), so the calf chances of mobs.xml are only the base.
 GLOBAL_LOOT = 0.9
@@ -139,15 +141,17 @@ class Geometry:
 
 
 def load_presets(dumps):
-    """{preset name: {material: {quality: [tiers, highest first]}}}"""
+    """{preset name: {material: {quality: {tier: nodes the game hands out, highest tier first}}}}"""
     out = {}
     for p in ET.parse(dumps / "resourcedistpresets.xml").getroot().iter("preset"):
         table = defaultdict(dict)
         for level in p:
             for entry in level:
                 if entry.tag.upper() in MATERIAL and int(entry.get("amount")) > 0:
-                    table[MATERIAL[entry.tag.upper()]].setdefault(level.tag, set()).add(int(entry.get("tier")))
-        out[p.get("name")] = {m: {q: sorted(t, reverse=True) for q, t in qs.items()} for m, qs in table.items()}
+                    amounts = table[MATERIAL[entry.tag.upper()]].setdefault(level.tag, {})
+                    tier = int(entry.get("tier"))
+                    amounts[tier] = amounts.get(tier, 0) + int(entry.get("amount"))
+        out[p.get("name")] = {m: {q: dict(sorted(t.items(), reverse=True)) for q, t in qs.items()} for m, qs in table.items()}
     return out
 
 
@@ -165,6 +169,12 @@ def tiers_for(presets, file, tier):
     return presets.get(f"T{tier}_{biome}_ROY_{place}", {})
 
 
+def load_portals(dumps):
+    """{map id: city whose S.A.F.E. Portal can send you there}"""
+    return {d.get("cluster"): PORTAL_CITY[p.get("cluster")]
+            for p in ET.parse(dumps / "outlandsteleportationportals.xml").getroot().iter("portal") for d in p}
+
+
 def load_enchant(dumps):
     """{distribution: {tier or "*": [P(.0), P(.1), P(.2), P(.3)]}}"""
     out = {}
@@ -180,7 +190,7 @@ def load_enchant(dumps):
 
 def build(dumps):
     dumps = pathlib.Path(dumps)
-    presets, geometry = load_presets(dumps), Geometry(dumps)
+    presets, geometry, portals = load_presets(dumps), Geometry(dumps), load_portals(dumps)
     clusters = [c for c in ET.parse(dumps / "cluster" / "world.xml").getroot().iter("cluster")
                 if c.get("file") and c.get("enabled") == "true" and "Test" not in c.get("displayname")]
     name_of = {c.get("id"): c.get("displayname") for c in clusters}
@@ -231,6 +241,8 @@ def build(dumps):
             row["loot"] = round(GLOBAL_LOOT * LOOT[kind], 3)
         if spots:
             row["id"] = c.get("id")
+            if row["id"] in portals:
+                row["portal"] = portals[row["id"]]
             x0, z0 = map(float, c.get("minimapBoundsMin").split())
             x1, z1 = map(float, c.get("minimapBoundsMax").split())
             details[row["id"]] = {
@@ -238,7 +250,8 @@ def build(dumps):
                 "exits": [[x, z, n if n in keep else None] for x, z, n in exits[row["id"]]],  # None: a dungeon
                 "grid": [GRID_ORIGIN, CELL, GRID_COLUMNS],
                 "spots": {m: {q: to_grid(points) for q, points in qs.items()} for m, qs in spots.items()},
-                "tiers": {m: {q: tiers[m][q] for q in spots[m]} for m in spots}}
+                "tiers": {m: {q: list(tiers[m][q]) for q in spots[m]} for m in spots},
+                "counts": {m: {q: list(tiers[m][q].values()) for q in spots[m]} for m in spots}}
     return maps, details
 
 
@@ -276,6 +289,9 @@ def main():
     compact = dict(ensure_ascii=False, separators=(",", ":"))
     (WEB / "maps.json").write_text("[\n" + ",\n".join(json.dumps(m, **compact) for m in maps) + "\n]\n", encoding="utf-8")
     (WEB / "enchant.json").write_text(json.dumps(load_enchant(pathlib.Path(sys.argv[1])), **compact) + "\n", encoding="utf-8")
+    # where every map connects, in one file, to know how long it takes to go from one to another
+    exits = {m["name"]: [e for e in details[m["id"]]["exits"] if e[2]] for m in maps if m.get("id") in details}
+    (WEB / "travel.json").write_text(json.dumps(exits, **compact) + "\n", encoding="utf-8")
     (WEB / "maps").mkdir(exist_ok=True)
     for id_, d in details.items():
         (WEB / "maps" / f"{id_}.json").write_text(json.dumps(d, **compact) + "\n", encoding="utf-8")
