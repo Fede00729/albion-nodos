@@ -4,21 +4,28 @@
 import * as M from "./model.js";
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 import { backendSupabase, backendDemo } from "./backend.js";
+import { loadMaps, loadDrawing, readyDrawing, searchMaps, resourcesOf, missingCrossings } from "./maps.js";
+import { mapView, fullView, optionsAt, MATERIAL_COLOR } from "./mapview.js";
 
 const RESOURCES = ["wood", "stone", "ore", "fiber", "hide"];
 const COLORS = ["blue", "yellow", "red", "black", "avalon"];
-const ENC_LABEL = ["", ".1", ".2", ".3", ".4"];
+const ENC_LABEL = ["", ".1", ".2", ".3", ".4"]; // .4 cannot be logged any more, only shown in old entries
 const RESOURCE_LABEL = { wood: "madera", stone: "piedra", ore: "mineral", fiber: "fibra", hide: "cuero", mammoth: "mamut" };
+const KIND_LABEL = { common: "mamut T8", ancient: "mamut anciano T8", aspect: "Aspecto T6 (1 espada)", guardian: "Blanco anciano T6 (2 espadas)" };
 const COLOR_LABEL = { blue: "azul", yellow: "amarilla", red: "roja", black: "negra", avalon: "avalon" };
+const BIOME_LABEL = { forest: "bosque", steppe: "estepa", mountain: "montaña", swamp: "pantano", highland: "tierras altas" };
 const STATE_LABEL = { full: "cargado", empty: "vacío", harvested: "cosechado" };
 const STRATEGY_LABEL = { route: "ruta", free: "libre", watch: "vigilia", hunt_route: "caza ruta", hunt_free: "caza libre" };
 const VIEWS = { nodes: nodesView, mammoths: mammothsView, route: routeView, data: dataView }; // tab -> view
 
-let db, me, data, tab;
+let db, me, data, tab, maps;
 const ui = {
   zone: readPref("zone") || "", ago: 0, fight: null, lastFight: null,
   routeMin: 60, roundTrip: false, lap: 90,
   dirty: false, dialog: false, // see isBusy()
+  editZone: null, // name of the zone being edited in the Datos tab
+  map: null,      // see mapState()
+  searching: false, // is the map search box open?
 };
 
 // ------------------------------------------------------------------ helpers
@@ -37,17 +44,31 @@ function h(tag, attrs = {}, ...children) {
   for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return el;
 }
+const num = (x, digits = 1) => x.toLocaleString("es-AR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const clock = (ts) => new Date(ts).toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", hour12: false });
+/** "hace 35 min", "hace 3 h", "hace 2 días" */
+function agoText(ts) {
+  const m = Math.max(0, Math.round((Date.now() - Date.parse(ts)) / 60000));
+  if (m < 1) return "recién";
+  if (m < 90) return `hace ${m} min`;
+  return m < 36 * 60 ? `hace ${Math.round(m / 60)} h` : `hace ${Math.round(m / 1440)} días`;
+}
 const pct = (p) => `${Math.round(p * 100)}%`;
-const probClass = (p) => (p >= 0.6 ? "high" : p >= 0.3 ? "medium" : "low");
+const probText = (p) => (p == null ? "al azar" : pct(p));
+const PROB_COLOR = { high: "#1f7a4d", medium: "#8a6d1a", low: "#4a525c", rare: "#6b4fa0" }; // like the .p classes, for the drawing
+const probClass = (p) => (p == null ? "rare" : p >= 0.6 ? "high" : p >= 0.3 ? "medium" : "low");
 const nickname = (mail) => data.members.find((m) => m.email.toLowerCase() === (mail || "").toLowerCase())?.nickname || (mail || "?").split("@")[0];
 let toastT;
-function toast(msg) {
-  const t = document.getElementById("toast");
-  t.textContent = msg; t.classList.add("show");
-  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 1800);
+/** Short message. With 'undo' it stays longer and carries a button to take the entry back. */
+function toast(msg, undo = null) {
+  const t = document.getElementById("toast"), hide = () => t.classList.remove("show");
+  t.replaceChildren(msg, undo ? h("button", { onclick: () => { hide(); undo(); } }, "Deshacer") : "");
+  t.classList.add("show");
+  clearTimeout(toastT); toastT = setTimeout(hide, undo ? 6000 : 1800);
 }
 function vibrate() { try { navigator.vibrate?.(30); } catch { /* ignore */ } }
 const now = () => new Date(Date.now() + 1000);
+const context = (mode) => new M.Context({ ...data, catalog: maps.odds }, now(), M.DEFAULT_METHOD, mode);
 const logTs = () => new Date(Date.now() - ui.ago * 60000).toISOString();
 
 async function attempt(fn, ok) {
@@ -62,7 +83,7 @@ async function init() {
   db.onSessionChange(() => location.reload());
   me = await db.currentUser();
   if (!me) return loginScreen();
-  await reloadData();
+  [maps] = await Promise.all([loadMaps(), reloadData()]);
   if (db.mode === "shared" && !data.members.some((m) => m.email.toLowerCase() === me)) return notMemberScreen();
   document.getElementById("tabs").classList.remove("hidden");
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => goTo(b.dataset.tab)));
@@ -94,7 +115,8 @@ function notMemberScreen() {
 
 function goTo(t) {
   if (!Object.hasOwn(VIEWS, t)) t = "nodes";
-  tab = t; writePref("tab", t);
+  if (t !== tab) scrollTo(0, 0);
+  tab = t; ui.editZone = null; ui.searching = false; writePref("tab", t);
   document.querySelectorAll("#tabs button").forEach((b) => b.setAttribute("aria-current", String(b.dataset.tab === t)));
   render();
 }
@@ -112,6 +134,7 @@ function refresh() { if (isBusy()) renderHeader(); else render(); }
 function renderHeader() {
   document.getElementById("who").textContent = nickname(me);
   const s = openSession();
+  document.getElementById("btn-session").classList.toggle("on", !!s);
   document.getElementById("btn-session").textContent = s ? `● ${STRATEGY_LABEL[s.strategy]} ${Math.round(M.minutes(s.started_at, new Date()))}′` : "Empezar sesión";
 }
 
@@ -120,233 +143,560 @@ function render() {
   ui.dirty = ui.dialog = false;
   renderHeader();
   const banner = db.mode === "demo"
-    ? h("div", { class: "banner" }, h("span", {}, "Modo demo: datos de ejemplo, guardados solo en este celular."),
-        h("button", { class: "btn small", onclick: () => { db.reset(); location.reload(); } }, "Reiniciar"))
+    ? h("div", { class: "banner" }, h("span", {}, "Demo: datos de ejemplo, solo en este dispositivo"),
+        h("button", { onclick: () => { db.reset(); location.reload(); } }, "Reiniciar"))
     : null;
-  const view = VIEWS[tab]();
+  const view = VIEWS[tab](), scroll = scrollY;
   app.replaceChildren(...[banner, ...[].concat(view)].filter(Boolean));
+  if (scrollY !== scroll) scrollTo(0, scroll); // logging something must not move the page
 }
 
 // ------------------------------------------------------------------ shared pieces
-function zoneSelector(onPick, suggested = null) {
+/** Can that resource appear in the zone? If the zone's resources were not filled in, anything can. */
+function canHave(zone, resource) {
+  const known = data.zones.find((z) => z.name === zone)?.resources;
+  return !known?.length || known.includes(resource);
+}
+
+function noZonesCard() {
+  return h("div", { class: "card" }, h("h2", {}, "Todavía no hay zonas"),
+    h("p", {}, "Buscá el mapa donde estás parado. El tier, el color y los materiales se completan solos."),
+    mapSearch());
+}
+
+/** Moves to a map. The first time, it is added to the shared zones with what the catalog knows. */
+async function goToMap(name) {
+  const m = maps.byName.get(name);
+  if (!data.zones.some((z) => z.name === name)) {
+    const row = { name, tier: m.tier, color: m.color, resources: resourcesOf(m) };
+    if (!await attempt(() => db.insert("zones", row), `${name}: agregado`)) return;
+    await reloadData();
+  }
+  ui.zone = name; ui.searching = false; writePref("zone", name); render();
+}
+
+const describeMap = (m) => ["T" + m.tier, COLOR_LABEL[m.color], BIOME_LABEL[m.biome]].filter(Boolean).join(" · ");
+
+function mapSearch() {
+  const results = h("div", { class: "chips wrap" });
+  const input = h("input", { type: "search", class: "wide", placeholder: "Buscar un mapa del juego", "aria-label": "Buscar un mapa del juego", autocomplete: "off", spellcheck: "false",
+    oninput: () => {
+      const found = searchMaps(maps, input.value);
+      results.replaceChildren(...found.map((m) => h("button", { class: "chip", onclick: () => goToMap(m.name) }, m.name, h("span", { class: "muted" }, ` ${describeMap(m)}`))));
+      if (!found.length && input.value.trim().length > 2) results.replaceChildren(h("p", { class: "muted" }, "No lo encuentro. Podés cargarlo a mano en la pestaña Datos."));
+    },
+    onkeydown: (e) => { if (e.key === "Enter") results.querySelector("button")?.click(); } });
+  return h("div", { class: "search" }, input, results);
+}
+
+/** Tier, color, biome and materials of the current zone. */
+function aboutZone() {
+  const z = data.zones.find((x) => x.name === ui.zone), m = maps.byName.get(ui.zone);
+  const materials = (z?.resources || []).filter((r) => r !== "mammoth").map((r) => RESOURCE_LABEL[r]).join(", ");
+  const about = [z?.tier ? "T" + z.tier : null, COLOR_LABEL[z?.color], BIOME_LABEL[m?.biome], materials].filter(Boolean).join(" · ");
+  return about ? h("p", { class: "muted" }, about) : null;
+}
+
+function neighborsCard() {
+  const neighbors = maps.byName.get(ui.zone)?.neighbors ?? [];
+  if (!neighbors.length) return null;
+  return h("div", { class: "card" }, h("h2", {}, "Pasar a un mapa vecino"),
+    h("div", { class: "chips wrap" }, neighbors.map((n) => h("button", { class: "chip", onclick: () => goToMap(n) }, n))));
+}
+
+function zoneSelector(onPick, suggested = null, describe = (z) => z) {
   const zones = data.zones.map((z) => z.name);
   if (!zones.includes(ui.zone)) ui.zone = zones[0] || "";
   const recent = [...new Set(data.obs.filter((o) => o.player === me).slice(-80).reverse()
     .map((o) => data.nodes.find((n) => n.id === o.node_id)?.zone).filter(Boolean))].slice(0, 6);
   const chips = suggested || recent;
   const sel = h("select", { class: "grow", "aria-label": "Zona actual", onchange: (e) => { ui.zone = e.target.value; writePref("zone", ui.zone); onPick(); } },
-    zones.map((z) => h("option", { value: z, selected: z === ui.zone }, z)));
-  const ago = h("select", { "aria-label": "Cuándo pasó", onchange: (e) => { ui.ago = Number(e.target.value); render(); } },
+    zones.map((z) => h("option", { value: z, selected: z === ui.zone }, describe(z))));
+  const ago = h("select", { "aria-label": "Cuándo pasó", class: ui.ago ? "on" : null, onchange: (e) => { ui.ago = Number(e.target.value); render(); } },
     [0, 2, 5, 10, 15, 30].map((m) => h("option", { value: m, selected: m === ui.ago }, m ? `hace ${m} min` : "ahora")));
   return h("div", { class: "card" },
     h("div", { class: "row" }, sel, ago),
-    chips.length ? h("div", { class: "chips", style: "margin-top:8px" }, chips.map((z) =>
-      h("button", { class: "chip", "aria-pressed": String(z === ui.zone), onclick: () => { ui.zone = z; writePref("zone", z); onPick(); } }, z))) : null);
+    h("div", { class: "chips" },
+      h("button", { class: "chip", "aria-expanded": String(ui.searching), onclick: () => {
+        ui.searching = !ui.searching; render();
+        if (ui.searching) document.querySelector("input[type=search]").focus();
+      } }, ui.searching ? "✕ Cerrar" : "🔍 Otro mapa"),
+      chips.map((z) => h("button", { class: "chip", "aria-pressed": String(z === ui.zone), onclick: () => { ui.zone = z; writePref("zone", z); onPick(); } }, z))),
+    ui.searching ? mapSearch() : null, aboutZone());
 }
 
-async function logObservation(node, state, extra = {}) {
+// ------------------------------------------------------------------ names of the nodes
+const HALF_MAP = 415; // map units from the center to the edge
+const AREAS = ["este", "noreste", "norte", "noroeste", "oeste", "suroeste", "sur", "sureste"];
+/** Part of the map a node is in, as seen on the drawing (north is up). */
+function areaOf({ x, y }) {
+  const right = x + y, up = y - x;
+  if (Math.hypot(right, up) < 0.35 * HALF_MAP) return "centro";
+  return AREAS[(Math.round(Math.atan2(up, right) / (Math.PI / 4)) + 8) % 8];
+}
+const isDrawn = (n) => n.x != null && n.y != null;
+/** Number of a node on the drawing: its order among those of its zone. */
+const nodeNumber = (n) => data.nodes.filter((o) => o.zone === n.zone && isDrawn(o) && o.id <= n.id).length;
+const nodeName = (n) => (isDrawn(n) ? `${nodeNumber(n)} · ${areaOf(n)}` : n.label);
+const typeName = ({ resource, tier, kind }) => (resource === "mammoth" ? KIND_LABEL[kind ?? "common"] : `${RESOURCE_LABEL[resource]} T${tier}`);
+const fullName = (n) => (isDrawn(n) ? `${typeName(n)} ${areaOf(n)}` : n.label);
+
+// ------------------------------------------------------------------ drawn map
+const MAMMOTH_TIER = 8;
+/** Kinds of mammoth the game files allow on a map. */
+const mammothsAt = (zone) => maps.byName.get(zone)?.mammoths ?? [];
+const mammothOption = (kind) => ({ resource: "mammoth", tier: M.MAMMOTHS[kind][0], kind });
+/** What can be logged: what the game allows there, or everything if the map is not in the catalog. */
+const mammothOptions = (zone) => Object.keys(M.MAMMOTHS)
+  .filter((k) => !mammothsAt(zone).length || mammothsAt(zone).includes(k)).map(mammothOption);
+/** Loot factor of a map: the more dangerous, the more creatures drop. 1 if it is not in the catalog. */
+const lootAt = (zone) => maps.byName.get(zone)?.loot ?? 1;
+/** What is being looked at on the drawing. It starts over when the zone or the tab changes. */
+function mapState() {
+  if (ui.map?.zone !== ui.zone || ui.map.tab !== tab)
+    ui.map = { zone: ui.zone, tab, view: null, spot: null, hidden: new Set(), tier: null };
+  return ui.map;
+}
+const hasDrawing = () => !!maps.byName.get(ui.zone)?.id;
+
+/** mode: "gathering" or "hunt"; nodes: the ones from Context.details(); buttons(target, node): how to log. */
+function mapCard(mode, nodes, buttons) {
+  if (!hasDrawing()) return null;
+  const st = mapState(), id = maps.byName.get(ui.zone).id, ready = readyDrawing(id);
+  if (ready) return h("div", { class: "card", id: "map" }, drawnMap(mode, ready, nodes, st, buttons));
+  const body = h("div", { class: "drawing-space" }, h("p", { class: "muted" }, "Cargando el mapa…"));
+  loadDrawing(id)
+    .then((map) => { body.className = ""; body.replaceChildren(...drawnMap(mode, map, nodes, st, buttons)); })
+    .catch((e) => { console.warn(e); body.replaceChildren(h("p", { class: "muted" }, "No pude cargar el dibujo del mapa. Fijate la conexión y recargá.")); });
+  return h("div", { class: "card", id: "map" }, body);
+}
+
+function spotsOf(map, mode) {
+  // the T8 hide of a steppe is the mammoth: it has its own tab
+  const common = mammothsAt(ui.zone).includes("common");
+  const isMammoth = (s, t) => common && s.resource === "hide" && t === MAMMOTH_TIER;
+  return map.spots.map((s) => (mode === "hunt"
+    ? { ...s, resource: "mammoth", tiers: s.tiers.filter((t) => isMammoth(s, t)) }
+    : { ...s, tiers: s.tiers.filter((t) => !isMammoth(s, t)) })).filter((s) => s.tiers.length);
+}
+
+function drawnMap(mode, map, nodes, st, buttons) {
+  const all = spotsOf(map, mode), canvas = h("canvas", { "aria-label": `Mapa de ${ui.zone}` }), sheet = h("div", {});
+  st.view ??= fullView(map.bounds);
+  const visible = () => all.filter((s) => !st.hidden.has(s.resource) && (!st.tier || s.tiers.includes(st.tier)));
+  let shown = visible();
+  const drawn = nodes.filter(isDrawn).map((n) => ({ ...n, number: String(nodeNumber(n)), color: PROB_COLOR[probClass(n.p)] }));
+  const update = () => { shown = visible(); view.draw(); sheet.replaceChildren(spotSheet(mode, st, nodes, buttons, update)); };
+  // the panel must not cover the place that was just tapped
+  const reveal = () => {
+    const hidden = canvas.getBoundingClientRect().bottom - (sheet.firstElementChild?.getBoundingClientRect().top ?? 0);
+    const room = canvas.getBoundingClientRect().top - document.querySelector("header").offsetHeight - 8;
+    if (hidden > 0 && room > 0) scrollBy({ top: Math.min(hidden + 8, room), behavior: "smooth" });
+  };
+  const view = mapView(canvas, map, {
+    state: () => ({ spots: shown, nodes: drawn, view: st.view, selected: st.spot }),
+    onView: (v) => { st.view = v; },
+    onTap: ({ node, exit, x, z, reach }) => {
+      if (exit) return goToMap(exit);
+      if (node) st.spot = { x: node.x, z: node.y, node: node.id };
+      else {
+        const [x0, z0, x1, z1] = map.bounds;
+        if (x < x0 || x > x1 || z < z0 || z > z1) return;
+        const near = mode === "hunt" ? mammothOptions(ui.zone) : optionsAt(shown, x, z, reach);
+        const options = near.length ? near : everyOption(all);
+        const obvious = options.length === 1 || options[0].kind === "common"; // by far the most frequent mammoth
+        st.spot = { x, z, options, unexpected: !near.length, pick: obvious ? options[0] : null };
+      }
+      vibrate(); update(); reveal();
+    },
+  });
+  const materials = [...new Set(all.map((s) => s.resource))], tiers = [...new Set(all.flatMap((s) => s.tiers))].sort((a, b) => b - a);
+  const chip = (text, on, onclick, color) => h("button", { class: "chip", "aria-pressed": String(on), onclick },
+    color ? h("span", { class: "dot", style: `background:${color}` }) : null, text);
+  const legend = h("div", {});
+  const drawLegend = () => legend.replaceChildren(
+    materials.length > 1 ? h("div", { class: "chips wrap" }, materials.map((r) => chip(RESOURCE_LABEL[r], !st.hidden.has(r), () => {
+      if (!st.hidden.delete(r)) st.hidden.add(r);
+      drawLegend(); update();
+    }, MATERIAL_COLOR[r]))) : "",
+    tiers.length > 1 ? h("div", { class: "chips wrap" }, [null, ...tiers].map((t) => chip(t ? `T${t}` : "todos los tiers", st.tier === t, () => { st.tier = t; drawLegend(); update(); }))) : "");
+  drawLegend();
+  sheet.replaceChildren(spotSheet(mode, st, nodes, buttons, update));
+  return [
+    h("div", { class: "drawing" }, canvas, h("div", { class: "zoom" },
+      h("button", { class: "btn small", "aria-label": "Acercar", onclick: () => view.zoomAt(1.6) }, "+"),
+      h("button", { class: "btn small", "aria-label": "Alejar", onclick: () => view.zoomAt(1 / 1.6) }, "−"))),
+    sheet, legend,
+    h("p", { class: "muted" }, mode === "hunt" ? (all.length ? "Tocá donde viste el mamut. En dorado, donde puede salir el T8; los demás aparecen al azar."
+      : "Tocá donde viste el mamut. En este mapa aparecen al azar y el juego no publica dónde.")
+      : "Tocá el lugar del recurso para anotarlo. En color, donde puede salir cada material (más fuerte, mejor tier); los números son los nodos ya anotados."),
+  ];
+}
+
+function everyOption(spots) {
+  const seen = new Map();
+  for (const s of spots) for (const tier of s.tiers) seen.set(`${s.resource}|${tier}`, { resource: s.resource, tier });
+  return [...seen.values()].sort((a, b) => (a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : b.tier - a.tier));
+}
+
+/** Panel at the bottom of the screen with what to log at the tapped place; empty if nothing is selected. */
+function spotSheet(mode, st, nodes, buttons, update) {
+  const spot = st.spot, known = spot && nodes.find((n) => n.id === spot.node);
+  if (!known && !spot?.options) return "";
+  const close = h("button", { class: "btn close", "aria-label": "Cerrar", onclick: () => { st.spot = null; update(); } }, "✕");
+  const panel = (name, about, ...content) => h("div", { class: "sheet", role: "region", "aria-label": "Anotar" },
+    h("div", { class: "head" }, h("div", { class: "grow" }, h("div", { class: "name" }, name), about ? h("div", { class: "muted" }, about) : null),
+      known ? h("span", { class: `p ${probClass(known.p)}` }, probText(known.p)) : null, close),
+    ui.ago ? h("p", { class: "when" }, `Se anota como hace ${ui.ago} min`) : null, content);
+  if (known) return panel(fullName(known), lastSeen(known), buttons(() => known, known));
+  const where = areaOf({ x: spot.x, y: spot.z });
+  return panel(spot.pick ? `${typeName(spot.pick)} ${where}` : `¿Qué hay acá? (${where})`,
+    spot.pick && mode !== "hunt" ? enchantText(spot.pick.tier) : null,
+    spot.unexpected ? h("p", { class: "muted" }, "Según los datos del juego, acá no sale nada. Si lo viste igual, elegí qué es:") : null,
+    spot.options.length > 1 ? h("div", { class: "chips wrap" }, spot.options.map((o) =>
+      h("button", { class: "chip", "aria-pressed": String(o === spot.pick), onclick: () => { spot.pick = o; update(); } },
+        h("span", { class: "dot", style: `background:${MATERIAL_COLOR[o.resource]}` }), typeName(o)))) : null,
+    spot.pick ? buttons(() => nodeAt(spot), spot.pick) : null);
+}
+
+/** Enchantment odds of the current map for a tier, according to the game's table. */
+function enchantText(tier) {
+  if (tier < M.MIN_ENCHANTED_TIER) return "Los de este tier no salen encantados.";
+  const table = maps.odds.enchant[maps.odds.maps.get(ui.zone)];
+  if (!table) return "";
+  const odds = (table[tier] ?? table["*"]).slice(1).map((p, i) => `${ENC_LABEL[i + 1]} ${(p * 100).toFixed(1).replace(".0", "").replace(".", ",")}%`);
+  return `Chance de encantado en este mapa: ${odds.join(" · ")}`;
+}
+
+/** The node at the tapped place, adding it the first time something is logged there. */
+async function nodeAt({ x, z, pick }) {
+  const row = { zone: ui.zone, label: `${x},${z} ${pick.resource}`, resource: pick.resource, tier: pick.tier, kind: pick.kind ?? null, x, y: z };
+  const node = await attempt(() => db.insert("nodes", row));
+  if (node) data.nodes.push(node);
+  return node;
+}
+
+/** What an entry says, in words. */
+function describeEntry(o, n) {
+  if (n?.resource === "mammoth") return { harvested: o.calf ? "muerto + CRÍA" : "muerto", full: "vivo", empty: "ausente" }[o.state];
+  return o.state === "harvested" ? `cosechado ${ENC_LABEL[o.enchantment] || ".0"}` : STATE_LABEL[o.state];
+}
+
+/** "vacío hace 12 min": the last thing anyone logged about a node. */
+function lastSeen(n) {
+  const last = data.obs.filter((o) => o.node_id === n.id).reduce((a, b) => (a && Date.parse(a.ts) >= Date.parse(b.ts) ? a : b), null);
+  return last ? `${describeEntry(last, n)} ${agoText(last.ts)}` : "sin anotaciones";
+}
+
+/** Takes back one of my entries; if that was all there was at a place I tapped, the place goes too. */
+async function undoEntry(entry) {
+  if (!await attempt(async () => { await db.remove("observations", entry.id); return true; }, "Borrada tu última anotación")) return;
+  await reloadData();
+  const n = data.nodes.find((x) => x.id === entry.node_id);
+  if (n && isDrawn(n) && n.created_by === me && !data.obs.some((o) => o.node_id === n.id)
+    && await attempt(async () => { await db.remove("nodes", n.id); return true; })) await reloadData();
+  render();
+}
+
+/** target: function that returns the node, or adds it if it is a new place on the drawing. */
+async function logObservation(target, state, extra = {}) {
+  const node = await target();
+  if (!node) return null;
   const row = { node_id: node.id, state, ts: logTs(), ...extra };
   if (state === "empty") row.enchantment = null;
   const r = await attempt(() => db.insert("observations", row));
   // "hace N min" applies to a single entry: if it stayed on, it would shift the time of the next ones
-  if (r) { ui.ago = 0; data.obs.push({ ...r, player: r.player || me }); render(); }
-  return r;
+  if (!r) return null;
+  ui.ago = 0; if (ui.map) ui.map.spot = null;
+  data.obs.push({ ...r, player: r.player || me }); render();
+  toast(`${fullName(node)}: ${extra.calf ? "¡CRÍA! 🎉" : describeEntry(r, node)}`, () => undoEntry(r));
+  return node;
 }
 
 function newNodeForm(kind) {
   const labelInput = h("input", { placeholder: kind === "mammoth" ? "apodo del punto (lago-1)" : "apodo (puente-1)", class: "grow" });
-  const rec = h("select", {}, RESOURCES.map((r) => h("option", { value: r }, RESOURCE_LABEL[r])));
-  const tier = h("select", {}, [4, 5, 6, 7, 8].map((t) => h("option", { value: t, selected: t === (kind === "mammoth" ? 8 : 6) }, "T" + t)));
+  const zoneTier = Math.max(4, data.zones.find((z) => z.name === ui.zone)?.tier ?? 6);
+  const possible = RESOURCES.filter((r) => canHave(ui.zone, r));
+  const rec = h("select", { "aria-label": "Material" }, (possible.length ? possible : RESOURCES).map((r) => h("option", { value: r }, RESOURCE_LABEL[r])));
+  const mammoth = kind === "mammoth";
+  const tier = mammoth
+    ? h("select", { "aria-label": "Mamut" }, mammothOptions(ui.zone).map((o) => h("option", { value: o.kind }, KIND_LABEL[o.kind])))
+    : h("select", { "aria-label": "Tier" }, [4, 5, 6, 7, 8].map((t) => h("option", { value: t, selected: t === zoneTier }, "T" + t)));
   return h("details", { class: "card" }, h("summary", {}, kind === "mammoth" ? "+ punto de mamut nuevo" : "+ nodo nuevo"),
     h("div", { class: "row", style: "margin-top:10px" }, labelInput, kind === "mammoth" ? null : rec, tier,
       h("button", { class: "btn primary", onclick: async () => {
         const label = labelInput.value.trim();
         if (!ui.zone) return toast("Primero cargá una zona (pestaña Datos)");
         if (!label) return toast("Falta el apodo");
-        const r = await attempt(() => db.insert("nodes", { zone: ui.zone, label, resource: kind === "mammoth" ? "mammoth" : rec.value, tier: Number(tier.value) }), "Agregado");
+        const r = await attempt(() => db.insert("nodes", { zone: ui.zone, label, ...(mammoth ? mammothOption(tier.value) : { resource: rec.value, tier: Number(tier.value) }) }), "Agregado");
         if (r) { data.nodes.push(r); render(); }
       } }, "Agregar")));
 }
 
 // ------------------------------------------------------------------ Nodes
 function nodesView() {
+  if (!data.zones.length) return noZonesCard();
   const selector = zoneSelector(render);
-  const ctx = new M.Context(data, now());
+  const ctx = context("gathering");
   const nodes = ctx.details(ui.zone);
+  const buttons = (target, { tier }) => {
+    const levels = tier < M.MIN_ENCHANTED_TIER ? [0] : [0, 1, 2, 3];
+    return h("div", { class: `buttons ${levels.length > 1 ? "enc" : "plain"}` },
+      levels.map((e) => h("button", { class: `e${e}`, "aria-label": `cosechado ${e}`, onclick: () => logObservation(target, "harvested", { enchantment: e }) }, ENC_LABEL[e] || ".0")),
+      h("button", { onclick: () => logObservation(target, "empty") }, "vacío"),
+      h("button", { onclick: () => logObservation(target, "full") }, "cargado"));
+  };
   const list = h("div", { class: "card" }, h("h2", {}, `Nodos en ${ui.zone || "—"}`),
-    nodes.length ? nodes.map((n) => h("div", { class: "node" },
-      h("div", { class: "head" }, h("span", { class: "name" }, n.label), h("span", { class: "meta" }, `${RESOURCE_LABEL[n.resource]} T${n.tier}`),
-        h("span", { class: `p ${probClass(n.p)}`, title: "probabilidad de que esté cargado ahora" }, pct(n.p))),
-      h("div", { class: "buttons enc" },
-        [0, 1, 2, 3, 4].map((e) => h("button", { class: `e${e}`, "aria-label": `cosechado ${e}`, onclick: () => logObservation(n, "harvested", { enchantment: e }).then((r) => r && toast(`${n.label}: cosechado ${ENC_LABEL[e] || ".0"}`)) }, e ? ENC_LABEL[e] : ".0")),
-        h("button", { onclick: () => logObservation(n, "empty").then((r) => r && toast(`${n.label}: vacío`)) }, "vacío"),
-        h("button", { onclick: () => logObservation(n, "full").then((r) => r && toast(`${n.label}: cargado`)) }, "cargado"))))
-    : h("p", { class: "muted" }, "Todavía no hay nodos en esta zona."));
-  return [selector, list, newNodeForm("node"),
-    h("p", { class: "muted" }, "Tocá .0 a .4 cuando lo vaciás vos (con su encantamiento), «vacío» si pasás y no tiene cargas, «cargado» si lo ves y no lo tocás.")];
+    nodes.length ? nodes.map((n) => nodeRow(n, buttons))
+      : h("p", { class: "muted" }, hasDrawing() ? "Todavía no hay nodos acá. Tocá el mapa donde veas uno." : "Todavía no hay nodos en esta zona."));
+  return [selector, mapCard("gathering", nodes, buttons), list, hasDrawing() ? null : newNodeForm("node"), neighborsCard(),
+    h("details", { class: "card" }, h("summary", {}, "¿Qué significa cada botón?"), h("p", { class: "muted" }, "Tocá .0 a .3 cuando lo vaciás vos (con su encantamiento), «vacío» si pasás y no tiene cargas, «cargado» si lo ves y no lo tocás. Los .4 no se anotan: salen al azar con timer, no vuelven a ese lugar."))];
+}
+
+/** A node in a list. On a drawn map it is one line, and tapping it opens the panel; otherwise it carries its buttons. */
+function nodeRow(n, buttons) {
+  const p = h("span", { class: `p ${probClass(n.p)}`, title: n.p == null ? "aparece al azar, sin horario" : "probabilidad de que esté ahora" }, probText(n.p));
+  const text = (name) => h("span", { class: "grow" }, h("span", { class: "name" }, name), h("span", { class: "meta" }, lastSeen(n)));
+  if (!isDrawn(n) || !hasDrawing())
+    return h("div", { class: "node" }, h("div", { class: "head" }, text(`${n.label} · ${typeName(n)}`), p), buttons(() => n, n));
+  return h("button", { class: "node line", onclick: () => { mapState().spot = { x: n.x, z: n.y, node: n.id }; render(); } },
+    h("span", { class: "badge", style: `border-color:${MATERIAL_COLOR[n.resource]};background:${PROB_COLOR[probClass(n.p)]}` }, nodeNumber(n)),
+    text(`${typeName(n)} ${areaOf(n)}`), p);
 }
 
 // ------------------------------------------------------------------ Mammoths
+/** 0.000161 -> "1 en 6.200"; 0.364 -> "36%"; from 1 up there is always at least one. */
+function chanceText(p) {
+  if (!p) return "no da";
+  if (p >= 1) return "segura";
+  return p > 0.05 ? pct(p) : `1 en ${Number((1 / p).toPrecision(2)).toLocaleString("es-AR", { useGrouping: "always" })}`;
+}
+
 function mammothStats() {
-  const mam = new Set(data.nodes.filter((n) => n.resource === "mammoth").map((n) => n.id));
+  const mam = new Map(data.nodes.filter((n) => n.resource === "mammoth").map((n) => [n.id, n.kind ?? "common"]));
   const kills = data.obs.filter((o) => mam.has(o.node_id) && o.state === "harvested");
+  const byKind = Object.fromEntries(Object.keys(M.MAMMOTHS).map((k) => [k, { kills: 0, calves: 0 }]));
+  for (const k of kills) { const c = byKind[mam.get(k.node_id)]; c.kills++; c.calves += k.calf === 1 ? 1 : 0; }
   const calves = kills.filter((k) => k.calf === 1);
   const byPlayer = {};
   for (const k of kills) byPlayer[k.player] = (byPlayer[k.player] || 0) + 1;
   const mins = kills.map((k) => k.minutes).filter((x) => x != null);
-  return { kills: kills.length, calves: calves.length, byPlayer, rate: M.calfRate(kills.length, calves.length),
+  return { kills: kills.length, calves: calves.length, byPlayer, byKind, rate: M.calfRate(byKind.common.kills, byKind.common.calves),
            fight: mins.length ? mins.reduce((a, b) => a + b, 0) / mins.length : null, calvesBy: calves.map((c) => c.player) };
 }
 
 function mammothsView() {
-  const withMammoth = [...new Set(data.nodes.filter((n) => n.resource === "mammoth").map((n) => n.zone))];
-  const selector = zoneSelector(render, withMammoth);
-  const ctx = new M.Context(data, now(), M.DEFAULT_METHOD, "hunt");
-  const spots = ctx.details(ui.zone);
+  if (!data.zones.length) return noZonesCard();
+  const withMammoth = [...new Set([
+    ...data.nodes.filter((n) => n.resource === "mammoth").map((n) => n.zone),
+    ...data.zones.filter((z) => z.resources?.includes("mammoth") || mammothsAt(z.name).length).map((z) => z.name)])];
+  const hasMammoths = (z) => withMammoth.includes(z) || canHave(z, "mammoth");
+  const selector = zoneSelector(render, withMammoth, (z) => (hasMammoths(z) ? z : `${z} (sin mamuts)`));
+  const ctx = context("hunt");
+  const spots = [...ctx.details(ui.zone), ...data.nodes.filter((n) => n.zone === ui.zone && n.resource === "mammoth" && M.isRare(n)).map((n) => ({ ...n, p: null }))];
   const fightMinutes = () => (ui.lastFight != null ? { minutes: ui.lastFight } : {});
-  const killed = async (n, calf) => {
-    const r = await logObservation(n, "harvested", { enchantment: 0, calf: calf ? 1 : 0, ...fightMinutes() });
-    if (r) { ui.lastFight = null; toast(calf ? "¡CRÍA! Anotada 🎉" : `${n.label}: muerto`); }
+  const killed = async (target, calf) => {
+    const n = await logObservation(target, "harvested", { enchantment: 0, calf: calf ? 1 : 0, ...fightMinutes() });
+    if (n) ui.lastFight = null;
   };
+  const buttons = (target) => h("div", { class: "buttons mammoth" },
+    h("button", { onclick: () => killed(target, false) }, "Muerto"),
+    h("button", { class: "calf", onclick: () => killed(target, true) }, "Muerto + CRÍA"),
+    h("button", { onclick: () => logObservation(target, "full") }, "Vivo"),
+    h("button", { onclick: () => logObservation(target, "empty") }, "Ausente"));
   const stopwatch = h("div", { class: "card" }, h("h2", {}, "Cronómetro de pelea"),
     h("div", { class: "row" },
-      h("span", { class: "large grow" }, ui.fight ? "peleando…" : ui.lastFight != null ? `${ui.lastFight.toFixed(1)} min` : "—"),
+      h("span", { class: "large grow" }, ui.fight ? "peleando…" : ui.lastFight != null ? `${num(ui.lastFight)} min` : "—"),
       ui.fight
         ? h("button", { class: "btn primary", onclick: () => { ui.lastFight = (Date.now() - ui.fight) / 60000; ui.fight = null; render(); } }, "Terminé")
         : h("button", { class: "btn", onclick: () => { ui.fight = Date.now(); render(); } }, "Empiezo")),
     h("p", { class: "muted" }, "Opcional: el tiempo se guarda con el próximo «muerto» y ajusta el cálculo del circuito."));
   const list = h("div", { class: "card" }, h("h2", {}, `Mamuts en ${ui.zone || "—"}`),
-    spots.length ? spots.map((n) => h("div", { class: "node" },
-      h("div", { class: "head" }, h("span", { class: "name" }, n.label), h("span", { class: "meta" }, `T${n.tier}`),
-        h("span", { class: `p ${probClass(n.p)}`, title: "probabilidad de que esté ahora" }, pct(n.p))),
-      h("div", { class: "buttons mammoth" },
-        h("button", { onclick: () => killed(n, false) }, "Muerto"),
-        h("button", { class: "calf", onclick: () => killed(n, true) }, "Muerto + CRÍA"),
-        h("button", { onclick: () => logObservation(n, "full").then((r) => r && toast(`${n.label}: vivo`)) }, "Vivo"),
-        h("button", { onclick: () => logObservation(n, "empty").then((r) => r && toast(`${n.label}: ausente`)) }, "Ausente"))))
-    : h("p", { class: "muted" }, "No hay puntos de mamut en esta zona."));
+    spots.length ? spots.map((n) => nodeRow(n, buttons))
+    : h("p", { class: "muted" }, hasMammoths(ui.zone) ? "Todavía no hay puntos de mamut en esta zona."
+      : "Según los datos del juego, en este mapa no salen mamuts. Si viste uno, corregilo en la pestaña Datos."));
   const s = mammothStats();
-  const rate = s.rate;
-  const kpis = h("div", { class: "card" }, h("h2", {}, "Entre todos"),
+    const kpis = h("div", { class: "card" }, h("h2", {}, "Entre todos"),
     h("div", { class: "kpis" },
       h("div", { class: "kpi" }, h("div", { class: "v" }, s.kills), h("div", { class: "l" }, "mamuts muertos")),
-      h("div", { class: "kpi" }, h("div", { class: "v" }, s.calves), h("div", { class: "l" }, "crías")),
-      h("div", { class: "kpi" }, h("div", { class: "v" }, rate ? (rate[0] * 100).toFixed(1) + "%" : "—"), h("div", { class: "l" }, "tasa de cría"))),
+      h("div", { class: "kpi" }, h("div", { class: "v" }, s.calves), h("div", { class: "l" }, "crías"))),
     h("p", { class: "muted" }, Object.entries(s.byPlayer).map(([j, n]) => `${nickname(j)}: ${n}`).join(" · ") || "Todavía nadie mató un mamut."),
-    rate ? h("p", { class: "muted" }, s.calves
-      ? `IC 95%: ${(rate[1] * 100).toFixed(1)}% a ${(rate[2] * 100).toFixed(1)}%. Para 50% de chance hacen falta ~${M.killsNeeded(rate[0], 0.5)} mamuts; para 90%, ~${M.killsNeeded(rate[0], 0.9)}.`
-      : `Sin crías todavía: con ${s.kills} muertes solo se sabe que la tasa es menor a ~${(rate[2] * 100).toFixed(1)}%.`) : null);
-  return [selector, list, stopwatch, kpis, newNodeForm("mammoth")];
+    h("h3", {}, mammothsAt(ui.zone).length ? `Chance de cría por muerte en ${ui.zone}` : "Chance de cría por muerte"),
+    Object.entries(M.MAMMOTHS).map(([k, [, chance]]) => {
+      const own = s.byKind[k];
+      const here = !mammothsAt(ui.zone).length || mammothsAt(ui.zone).includes(k);
+      return h("div", { class: "odds" }, h("span", { class: "grow" }, KIND_LABEL[k]), h("strong", {}, here ? chanceText(chance * lootAt(ui.zone)) : "no sale acá"),
+        h("span", { class: "muted" }, own.kills ? `ustedes: ${own.calves} de ${own.kills}` : "ustedes: —"));
+    }),
+    h("p", { class: "muted" }, `Sale de los archivos del juego${mammothsAt(ui.zone).length ? "" : " (chance base)"}: sube con el peligro del mapa, y con Premium es 1,5 veces mayor. Al lado, lo que les tocó a ustedes.`));
+  return [selector, hasMammoths(ui.zone) ? mapCard("hunt", spots, buttons) : null, list, stopwatch, kpis,
+    hasMammoths(ui.zone) && !hasDrawing() ? newNodeForm("mammoth") : null, neighborsCard()];
 }
 
 // ------------------------------------------------------------------ Route
 function routeView() {
+  if (!data.zones.length) return noZonesCard();
   const network = M.graph(data.zones, data.connections);
   const mode = readPref("route-mode") || "hunt";
-  const picker = h("div", { class: "chips" },
+  const field = (label, control) => h("label", { class: "field" }, h("span", {}, label), control);
+  const zoneLink = (z) => h("button", { class: "link", "aria-label": `Abrir ${z}`, onclick: () => { ui.zone = z; writePref("zone", z); goTo(mode === "hunt" ? "mammoths" : "nodes"); } }, z);
+  const chances = (nodes, name) => h("div", { class: "chances" }, nodes.map((n) => h("span", {}, `${name(n)} `, h("b", { class: probClass(n.p) }, pct(n.p)))));
+  const picker = h("div", { class: "segmented" },
     [["hunt", "Circuito de mamuts"], ["gathering", "Ruta de recolección"]].map(([m, t]) =>
-      h("button", { class: "chip", "aria-pressed": String(m === mode), onclick: () => { writePref("route-mode", m); render(); } }, t)));
-  const start = h("select", { class: "grow", "aria-label": "Zona de salida" }, data.zones.map((z) => h("option", { value: z.name, selected: z.name === ui.zone }, z.name)));
+      h("button", { "aria-pressed": String(m === mode), onclick: () => { writePref("route-mode", m); render(); } }, t)));
+  const start = h("select", { "aria-label": "Zona de salida", onchange: () => recompute() }, data.zones.map((z) => h("option", { value: z.name, selected: z.name === ui.zone }, z.name)));
   const output = h("div", {});
-  let controls;
+  let controls, recompute;
   if (mode === "hunt") {
-    const lap = h("input", { type: "number", min: 10, max: 180, value: ui.lap, style: "width:90px", "aria-label": "minutos máximos por vuelta" });
+    const lap = h("input", { type: "number", min: 10, max: 180, value: ui.lap, inputmode: "numeric", "aria-label": "minutos máximos por vuelta", onchange: () => recompute() });
     const compute = () => {
       ui.lap = Number(lap.value) || 90;
-      const ctx = new M.Context(data, now(), M.DEFAULT_METHOD, "hunt");
+      const ctx = context("hunt");
       const c = M.circuit(ctx, network, start.value, ui.lap);
-      if (!c.zones.length) return output.replaceChildren(h("p", { class: "muted" }, "No hay puntos de mamut al alcance. Cargá puntos y conexiones."));
+      if (!c.zones.length) return output.replaceChildren(h("p", { class: "muted" }, "No hay mamuts T8 al alcance. Anotá dónde los viste (pestaña Mamuts) y cuánto tardás entre mapas (pestaña Datos)."));
       const s = mammothStats();
-      const p = s.rate && s.calves ? s.rate[0] : null;
+      const p = s.rate?.[0] || null; // 0 while no common one dropped a calf, even if another kind did
+      const chance = p ?? M.MAMMOTHS.common[1] * c.zones.reduce((sum, z) => sum + lootAt(z), 0) / c.zones.length;
       output.replaceChildren(
         h("div", { class: "kpis" },
           h("div", { class: "kpi" }, h("div", { class: "v" }, `${Math.round(c.lap)}′`), h("div", { class: "l" }, "por vuelta")),
-          h("div", { class: "kpi" }, h("div", { class: "v" }, c.kills_per_lap.toFixed(1)), h("div", { class: "l" }, "mamuts por vuelta")),
-          h("div", { class: "kpi" }, h("div", { class: "v" }, c.kills_per_h.toFixed(1)), h("div", { class: "l" }, "mamuts por hora"))),
+          h("div", { class: "kpi" }, h("div", { class: "v" }, num(c.kills_per_lap)), h("div", { class: "l" }, "mamuts por vuelta")),
+          h("div", { class: "kpi" }, h("div", { class: "v" }, num(c.kills_per_h)), h("div", { class: "l" }, "mamuts por hora"))),
         h("ol", { class: "route" }, c.zones.map((z, i) => {
           const via = c.legs[i].slice(1, -1);
-          return h("li", {}, h("strong", {}, z), via.length ? h("span", { class: "muted" }, ` (pasando por ${via.join(" → ")})`) : null,
-            h("div", { class: "muted" }, ctx.details(z).map((n) => `${n.label} ${pct(n.p)}`).join(" · ")));
+          return h("li", {}, zoneLink(z), via.length ? h("div", { class: "muted" }, `pasando por ${via.join(" → ")}`) : null,
+            chances(ctx.details(z), nodeName));
         }), h("li", { class: "muted" }, `volver a ${start.value} y repetir`)),
-        p ? h("p", { class: "muted" }, `Con la tasa de cría de ustedes (${(p * 100).toFixed(1)}%): ~${(1 / p / c.kills_per_h).toFixed(1)} h de caza en promedio por cría.`) : null);
+        h("p", { class: "muted" }, `Cuenta solo el mamut T8 común, el único con horario. ${p ? "Con la tasa de cría de ustedes" : "Con la chance que dan los archivos del juego, sin Premium"} (${chanceText(chance)}): ~${Math.round(1 / chance / c.kills_per_h).toLocaleString("es-AR")} h de caza en promedio por cría.`));
     };
-    controls = h("div", { class: "row" }, start, h("span", { class: "muted" }, "vuelta máx."), lap, h("button", { class: "btn primary", onclick: compute }, "Calcular"));
-    queueMicrotask(compute);
+    recompute = compute;
+    controls = h("div", { class: "fields" }, field("Salís de", start), field("Vuelta máxima (min)", lap));
+    compute();
   } else {
-    const min = h("input", { type: "number", min: 10, max: 240, value: ui.routeMin, style: "width:90px", "aria-label": "minutos disponibles" });
-    const roundTrip = h("input", { type: "checkbox", checked: ui.roundTrip });
+    const min = h("input", { type: "number", min: 10, max: 240, value: ui.routeMin, inputmode: "numeric", "aria-label": "minutos disponibles", onchange: () => recompute() });
+    const roundTrip = h("input", { type: "checkbox", checked: ui.roundTrip, onchange: () => recompute() });
     const compute = () => {
       ui.routeMin = Number(min.value) || 60; ui.roundTrip = roundTrip.checked;
-      const ctx = new M.Context(data, now());
+      const ctx = context("gathering");
       const plan = M.planRoute(ctx, network, start.value, ui.routeMin, { roundTrip: ui.roundTrip });
-      if (!plan.stops.length) return output.replaceChildren(h("p", { class: "muted" }, "Nada entra en ese tiempo. ¿Cargaste las conexiones?"));
+      if (!plan.stops.length) return output.replaceChildren(h("p", { class: "muted" }, "Nada entra en ese tiempo. Probá con más minutos, o anotá cuánto tardás entre mapas (pestaña Datos)."));
       output.replaceChildren(h("ol", { class: "route" }, plan.stops.map(([z, arrival, v, dur], i) => {
         const via = plan.legs[i].slice(1, -1);
         const top = ctx.details(z, arrival).filter((n) => n.p >= 0.3).slice(0, 6);
-        return h("li", {}, h("strong", {}, z), h("span", { class: "muted" }, ` min ${arrival.toFixed(0)} · valor ${v.toFixed(1)} · ~${dur.toFixed(0)} min`),
+        return h("li", {}, zoneLink(z), h("div", { class: "muted" }, `llegás a los ${num(arrival, 0)} min · te lleva ~${num(dur, 0)} min · ${num(v)} puntos`),
           via.length ? h("div", { class: "muted" }, `pasando por ${via.join(" → ")}`) : null,
-          h("div", { class: "muted" }, top.length ? "revisar: " + top.map((n) => `${n.label} ${pct(n.p)}`).join(", ")
-            : ctx.nodes.get(z) ? "" : "zona sin datos: explorala"));
-      })), h("p", { class: "muted" }, `Valor esperado ${plan.value.toFixed(1)} en ${plan.min.toFixed(0)} min.`));
+          top.length ? chances(top, fullName) : ctx.nodes.get(z) ? null : h("div", { class: "muted" }, "zona sin datos: explorala"));
+      })), h("p", { class: "muted" }, `En total: ${num(plan.value)} puntos en ${num(plan.min, 0)} min. Un nodo .1 vale 1 punto; un .2, 2; un .3, 4.`));
     };
-    controls = h("div", { class: "row" }, start, min, h("span", { class: "muted" }, "min"),
-      h("label", { class: "check" }, roundTrip, "volver"), h("button", { class: "btn primary", onclick: compute }, "Calcular"));
-    queueMicrotask(compute);
+    recompute = compute;
+    controls = h("div", { class: "fields" }, field("Salís de", start), field("Tenés (min)", min), h("label", { class: "check" }, roundTrip, "Terminar donde empecé"));
+    compute();
   }
-  return [h("div", { class: "card" }, picker, controls, h("div", { style: "margin-top:10px" }, output))];
+  return [h("div", { class: "card" }, picker, controls, output)];
 }
 
 // ------------------------------------------------------------------ Data
+/** Form to add a zone, or to edit ui.editZone (everything but its name, which is its key). */
+function zoneForm() {
+  const old = data.zones.find((z) => z.name === ui.editZone);
+  const name = h("input", { placeholder: "nombre de la zona", class: "grow", value: old?.name, disabled: !!old });
+  const tier = h("select", { "aria-label": "Tier" }, [2, 3, 4, 5, 6, 7, 8].map((t) => h("option", { value: t, selected: t === (old?.tier ?? 6) }, "T" + t)));
+  const color = h("select", { "aria-label": "Color" }, COLORS.map((c) => h("option", { value: c, selected: c === (old?.color ?? "red") }, COLOR_LABEL[c])));
+  const picked = new Set(old?.resources || []);
+  const toggle = (r, text) => h("button", { class: "chip", "aria-pressed": String(picked.has(r)), onclick: (e) => {
+    if (!picked.delete(r)) picked.add(r);
+    e.target.setAttribute("aria-pressed", String(picked.has(r)));
+    ui.dirty = true;
+  } }, text);
+  const save = async () => {
+    const key = old ? old.name : name.value.trim();
+    if (!key) return toast("Falta el nombre");
+    if (!RESOURCES.some((r) => picked.has(r))) return toast("Marcá los materiales del mapa");
+    const row = { name: key, tier: Number(tier.value), color: color.value,
+                  resources: [...RESOURCES, "mammoth"].filter((r) => picked.has(r)) };
+    const ok = await attempt(() => (old ? db.upsert("zones", row, "name") : db.insert("zones", row)), old ? "Zona guardada" : "Zona agregada");
+    if (!ok) return;
+    ui.editZone = null;
+    if (!old) { ui.zone = key; writePref("zone", key); }
+    await reloadData(); render();
+  };
+  const card = (...content) => (old ? h("div", { class: "card" }, h("h2", {}, "Corregir zona"), ...content)
+    : h("details", { class: "card" }, h("summary", {}, "Cargar una zona a mano (si no aparece en el buscador)"), ...content));
+  return card(
+    h("div", { class: "row", style: "margin-top:10px" }, name, tier, color),
+    h("p", { class: "muted" }, "¿Qué materiales tiene este mapa?"),
+    h("div", { class: "chips wrap" }, RESOURCES.map((r) => toggle(r, RESOURCE_LABEL[r]))),
+    h("p", { class: "muted" }, "¿Pueden salir mamuts? Marcalo solo si es así."),
+    h("div", { class: "chips wrap" }, toggle("mammoth", "salen mamuts")),
+    h("div", { class: "row" }, h("button", { class: "btn primary", onclick: save }, old ? "Guardar cambios" : "Agregar"),
+      old ? h("button", { class: "btn", onclick: () => { ui.editZone = null; render(); } }, "Cancelar") : null));
+}
+
+async function saveCrossing(a, b, minutes) {
+  if (a === b || !(minutes > 0)) return toast("Elegí dos zonas distintas y los minutos");
+  const ok = await attempt(async () => {
+    await db.upsert("connections", { zone_a: a, zone_b: b, minutes }, "zone_a,zone_b");
+    await db.upsert("connections", { zone_a: b, zone_b: a, minutes }, "zone_a,zone_b");
+    return true;
+  }, "Conexión guardada");
+  if (ok) { await reloadData(); render(); }
+}
+
+const MAX_CROSSINGS = 6; // so that the list does not take over the screen
+/** Loaded maps that touch in the game: only the minutes are missing. */
+function crossingsToTime() {
+  const missing = missingCrossings(maps, data.zones, data.connections, ui.zone);
+  if (!missing.length) return null;
+  return h("div", { class: "card" }, h("h2", {}, "Falta medir el cruce"),
+    h("p", { class: "muted" }, "Estos mapas se tocan. Anotá cuántos minutos tardás, montado, de portal a portal: lo usa la pestaña Ruta."),
+    missing.slice(0, MAX_CROSSINGS).map(([a, b]) => {
+      const mins = h("input", { type: "number", min: 0.5, step: 0.5, placeholder: "min", style: "width:80px", "aria-label": `Minutos entre ${a} y ${b}` });
+      return h("div", { class: "row zone" }, h("div", { class: "grow" }, `${a} ↔ ${b}`), mins,
+        h("button", { class: "btn small", onclick: () => saveCrossing(a, b, Number(mins.value)) }, "Guardar"));
+    }),
+    missing.length > MAX_CROSSINGS ? h("p", { class: "muted" }, `Y ${missing.length - MAX_CROSSINGS} más: van apareciendo a medida que anotás.`) : null);
+}
+
+function zoneList() {
+  if (!data.zones.length) return null;
+  const about = (z) => [z.tier ? "T" + z.tier : null, COLOR_LABEL[z.color],
+    z.resources?.length ? z.resources.map((r) => (r === "mammoth" ? "mamuts" : RESOURCE_LABEL[r])).join(", ") : "faltan los materiales"].filter(Boolean).join(" · ");
+  return h("details", { class: "card" }, h("summary", {}, `Zonas cargadas (${data.zones.length})`),
+    data.zones.map((z) => h("div", { class: "row zone" },
+      h("div", { class: "grow" }, h("strong", {}, z.name), h("div", { class: "muted" }, about(z))),
+      h("button", { class: "btn small", "aria-label": `Corregir ${z.name}`, onclick: () => { ui.editZone = z.name; render(); scrollTo(0, 0); } }, "Corregir"))));
+}
+
 function dataView() {
-  const name = h("input", { placeholder: "nombre de la zona", class: "grow" });
-  const tier = h("select", {}, [2, 3, 4, 5, 6, 7, 8].map((t) => h("option", { value: t, selected: t === 6 }, "T" + t)));
-  const color = h("select", {}, COLORS.map((c) => h("option", { value: c, selected: c === "red" }, COLOR_LABEL[c])));
   const zoneA = h("select", { class: "grow" }, data.zones.map((z) => h("option", { value: z.name, selected: z.name === ui.zone }, z.name)));
   const zoneB = h("select", { class: "grow" }, data.zones.map((z) => h("option", { value: z.name }, z.name)));
   const mins = h("input", { type: "number", min: 0.5, step: 0.5, placeholder: "min", style: "width:80px" });
   const mine = data.obs.filter((o) => o.player === me);
   const node = new Map(data.nodes.map((n) => [n.id, n]));
   const recent = [...data.obs].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 15);
-  const describe = (o) => {
+  const entry = (o) => {
     const n = node.get(o.node_id);
-    if (!n) return "?";
-    if (n.resource === "mammoth") return { harvested: o.calf ? "muerto + CRÍA" : "muerto", full: "vivo", empty: "ausente" }[o.state];
-    return o.state === "harvested" ? `cosechado ${ENC_LABEL[o.enchantment] || ".0"}` : STATE_LABEL[o.state];
+    return h("div", { class: "entry" }, h("time", { datetime: o.ts, title: agoText(o.ts) }, clock(o.ts)),
+      h("div", { class: "grow" }, h("div", {}, h("strong", {}, describeEntry(o, n)), n ? ` · ${fullName(n)}` : ""),
+        h("div", { class: "muted" }, [n?.zone, nickname(o.player)].filter(Boolean).join(" · "))));
   };
   return [
-    h("div", { class: "card" }, h("h2", {}, "Nueva zona"),
-      h("div", { class: "row" }, name, tier, color, h("button", { class: "btn primary", onclick: async () => {
-        if (!name.value.trim()) return toast("Falta el nombre");
-        const r = await attempt(() => db.insert("zones", { name: name.value.trim(), tier: Number(tier.value), color: color.value }), "Zona agregada");
-        if (r) { await reloadData(); ui.zone = r.name; writePref("zone", ui.zone); render(); }
-      } }, "Agregar"))),
-    h("div", { class: "card" }, h("h2", {}, "Conexión entre zonas"),
+    ui.editZone ? zoneForm() : null,
+    h("div", { class: "card" }, h("div", { class: "head" }, h("h2", {}, "Últimas anotaciones"),
+      h("button", { class: "btn danger", disabled: !mine.length, onclick: () => undoEntry(mine.reduce((a, b) => (a.id > b.id ? a : b))) }, "Deshacer mi última")),
+      recent.length ? recent.map(entry) : h("p", { class: "muted" }, "Todavía no hay anotaciones.")),
+    crossingsToTime(),
+    h("div", { class: "card" }, h("h2", {}, "Agregar un mapa"), mapSearch()),
+    zoneList(),
+    ui.editZone ? null : zoneForm(),
+    h("details", { class: "card" }, h("summary", {}, "Cargar o corregir un cruce"),
       h("p", { class: "muted" }, "Minutos de portal a portal, montado. Se guarda en los dos sentidos."),
-      h("div", { class: "row" }, zoneA, zoneB, mins, h("button", { class: "btn primary", onclick: async () => {
-        const m = Number(mins.value);
-        if (zoneA.value === zoneB.value || !(m > 0)) return toast("Elegí dos zonas distintas y los minutos");
-        const ok = await attempt(async () => {
-          await db.upsert("connections", { zone_a: zoneA.value, zone_b: zoneB.value, minutes: m }, "zone_a,zone_b");
-          await db.upsert("connections", { zone_a: zoneB.value, zone_b: zoneA.value, minutes: m }, "zone_a,zone_b");
-          return true;
-        }, "Conexión guardada");
-        if (ok) { await reloadData(); render(); }
-      } }, "Guardar"))),
-    h("div", { class: "card" }, h("h2", {}, "Últimas anotaciones"),
-      h("table", {}, h("tr", {}, h("th", {}, "hora"), h("th", {}, "quién"), h("th", {}, "dónde"), h("th", {}, "qué")),
-        recent.map((o) => h("tr", {}, h("td", {}, new Date(o.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })),
-          h("td", {}, nickname(o.player)), h("td", {}, `${node.get(o.node_id)?.zone ?? "?"} / ${node.get(o.node_id)?.label ?? "?"}`), h("td", {}, describe(o))))),
-      h("div", { class: "row", style: "margin-top:10px" },
-        h("button", { class: "btn danger", disabled: !mine.length, onclick: async () => {
-          const last = mine.reduce((a, b) => (a.id > b.id ? a : b));
-          if (await attempt(() => db.remove("observations", last.id), "Borrada tu última anotación")) { await reloadData(); render(); }
-        } }, "Deshacer mi última"))),
-    h("div", { class: "card" }, h("h2", {}, "Exportar"),
-      h("p", { class: "muted" }, "Baja todo en un archivo para analizarlo en la compu con import_data.py y las herramientas de Python."),
-      h("button", { class: "btn", onclick: exportData }, "Descargar datos (JSON)")),
+      h("div", { class: "row" }, zoneA, zoneB, mins,
+        h("button", { class: "btn primary", onclick: () => saveCrossing(zoneA.value, zoneB.value, Number(mins.value)) }, "Guardar"))),
     h("div", { class: "card" }, h("h2", {}, "Miembros"),
       h("p", { class: "muted" }, data.members.map((m) => m.nickname).join(" · ") || "—"),
-      db.mode === "shared" ? h("button", { class: "btn small", onclick: () => db.logout() }, "Salir") : null),
+      h("div", { class: "row" }, h("button", { class: "btn", onclick: exportData }, "Descargar datos (JSON)"),
+        db.mode === "shared" ? h("button", { class: "btn", onclick: () => db.logout() }, "Salir") : null)),
   ];
 }
 

@@ -1,8 +1,9 @@
 """Generate web/demo.json (sample data for the page) with the simulator.
-Zones and numbers are MADE UP. Usage: python scripts/generate_demo.py"""
+Zones and numbers are MADE UP, except two real maps that show the drawing; their entries are made up too. Usage: python scripts/generate_demo.py"""
 import datetime as dt
 import json
 import pathlib
+import random
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -18,6 +19,45 @@ NAMES = {  # fantasy names, so they are not mistaken for real zones (in Spanish,
     "red-3": "Llanura del Lobo", "red-4": "Paso Ceniza", "black-1": "Tundra Negra",
     "black-2": "Pantano Hondo", "black-3": "Cumbres Grises", "black-4": "Estepa del Mamut",
 }
+
+
+REAL_MAPS = {"Roastcorpse Steppe": 9, "Sunfang Dawn": 4}  # how many places to log on each
+
+
+def add_real_maps(data, players):
+    """Puts first a gathering map and a mammoth map of the game, with made-up entries on real spots."""
+    rng = random.Random(7)
+    catalog = {x["name"]: x for x in json.loads((ROOT / "web" / "maps.json").read_text(encoding="utf-8"))}
+    end = max(m.parse_ts(o["ts"]) for o in data["obs"])
+    zones, nodes, obs = [], [], []
+    node_id, obs_id = max(n["id"] for n in data["nodes"]), max(o["id"] for o in data["obs"])
+    for name, places in REAL_MAPS.items():
+        info = catalog[name]
+        zones.append(dict(name=name, tier=info["tier"], color=info["color"], resources=info["resources"]))
+        d = json.loads((ROOT / "web" / "maps" / f"{info['id']}.json").read_text(encoding="utf-8"))
+        origin, size, columns = d["grid"]
+        hunt = "common" in info.get("mammoths", [])
+        for _ in range(places):
+            material = "hide" if hunt else rng.choice(sorted(d["spots"]))
+            quality = "high" if hunt else rng.choice(("high", "high", "medium"))
+            steps = d["spots"][material][quality]
+            cell = sum(steps[:rng.randrange(1, len(steps))])
+            x, z = (round(origin + (c + 0.5) * size) for c in (cell % columns, cell // columns))
+            node_id += 1
+            resource = "mammoth" if hunt else material
+            nodes.append(dict(id=node_id, zone=name, label=f"{x},{z} {resource}", resource=resource,
+                              tier=d["tiers"][material][quality][0], x=x, y=z, created_by=players[0]))
+            t = end - dt.timedelta(minutes=rng.uniform(150, 200))
+            while t < end - dt.timedelta(minutes=2):
+                state = rng.choice(("harvested", "harvested", "empty", "full"))
+                obs_id += 1
+                obs.append(dict(id=obs_id, node_id=node_id, ts=m.iso(t), state=state, minutes=None, player=rng.choice(players),
+                                enchantment=(0 if hunt else rng.choice((0, 0, 0, 1))) if state == "harvested" else None,
+                                calf=0 if hunt and state == "harvested" else None))
+                t += dt.timedelta(minutes=rng.uniform(25, 60))
+    data["zones"] = [dict(z, position=i) for i, z in enumerate(zones + data["zones"])]
+    data["nodes"] += nodes
+    data["obs"] += obs
 
 
 def main(output=ROOT / "web" / "demo.json"):
@@ -47,6 +87,7 @@ def main(output=ROOT / "web" / "demo.json"):
     }
     con.close()
     tmp.unlink()
+    add_real_maps(data, players)
     output.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"{output}: {len(data['nodes'])} nodes, {len(data['obs'])} observations")
 

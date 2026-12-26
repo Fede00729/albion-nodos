@@ -68,7 +68,7 @@ export async function backendSupabase(url, key) {
 }
 
 // ------------------------------------------------------------------ Demo
-const DEMO_KEY = "albion-nodos-demo-v2";
+const DEMO_KEY = "albion-nodos-demo-v3";
 
 export async function backendDemo(demoUrl = "demo.json") {
   let data = null;
@@ -96,6 +96,7 @@ export async function backendDemo(demoUrl = "demo.json") {
     async insert(table, row) {
       const f = { ...row };
       if (["nodes", "observations", "sessions"].includes(table)) f.id = nextId(table);
+      if (table === "nodes") f.created_by = me;
       if (table === "observations") { f.ts ??= new Date().toISOString(); f.player = me; }
       if (table === "sessions") { f.started_at ??= new Date().toISOString(); f.player = me; }
       if (table === "zones" && data.zones.some((z) => z.name === f.name)) throw new Error("Esa zona ya existe");
