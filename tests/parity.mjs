@@ -4,6 +4,7 @@ import * as M from "../web/model.js";
 
 const d = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const now = new Date(d.now);
+if (d.catalog) d.catalog.maps = new Map(Object.entries(d.catalog.maps));
 const rows = M.enrich(d).filter((r) => new Date(r.ts) < now);
 const res = M.summarizeRespawn(M.respawnIntervals(rows));
 const windows = {};
@@ -18,8 +19,8 @@ const ctxc = new M.Context(d, now, M.DEFAULT_METHOD, "hunt");
 const circuits = Object.fromEntries(d.zones.map((z) => [z.name, M.circuit(ctxc, network, z.name, 90)]));
 const kills = rows.filter((r) => r.resource === "mammoth" && r.state === "harvested");
 console.log(JSON.stringify({
-  windows, pmax, probs,
+  windows, pmax, probs, weights: Object.fromEntries([...ctx.nodes.values()].flat().map((n) => [n.id, n.w])),
   plan: { value: plan.value, min: plan.min, zones: plan.stops.map((p) => p[0]) },
-  circuits,
+  circuits, mammoths: M.MAMMOTHS,
   rate: M.calfRate(kills.length, kills.reduce((s, r) => s + (r.calf || 0), 0)),
 }));

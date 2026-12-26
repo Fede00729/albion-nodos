@@ -106,6 +106,27 @@ def test_bootstrap_detects_a_clear_difference():
     assert lo > 0 and abs(diff - 5) < 1e-9
 
 
+def test_kinds_of_mammoth(tmp_path):
+    from db import MAMMOTH_KINDS, connect
+    from model import MAMMOTHS
+    import analysis
+    assert tuple(MAMMOTHS) == MAMMOTH_KINDS
+    assert run_cli(tmp_path, "mammoth", "Steppe", "old", "killed", "--kind", "guardian", "--calf").returncode == 0
+    assert run_cli(tmp_path, "mammoth", "Steppe", "lake-1", "killed").returncode == 0
+    con = connect(tmp_path / "cli.db")
+    assert [tuple(r) for r in con.execute("SELECT tier, kind FROM nodes ORDER BY id")] == [(6, "guardian"), (8, "common")]
+    r = analysis.summarize_mammoths(con)
+    assert r["by_kind"] == {"guardian": (1, 1), "common": (1, 0)} and r["rate"][0] == 0
+
+
+def test_older_database_gets_the_kind_column(tmp_path):
+    from db import connect
+    con = connect(tmp_path / "old.db")
+    con.execute("ALTER TABLE nodes DROP COLUMN kind") if sqlite3.sqlite_version_info >= (3, 35) else pytest.skip()
+    con.commit(); con.close()
+    assert "kind" in {r["name"] for r in connect(tmp_path / "old.db").execute("PRAGMA table_info(nodes)")}
+
+
 def test_cli_mammoth(tmp_path):
     from db import connect
     assert run_cli(tmp_path, "mammoth", "Steppe", "lake-1", "killed", "--minutes", "4").returncode == 0

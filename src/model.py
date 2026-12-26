@@ -14,13 +14,24 @@ it already respawned, and the lower bound is inflated. Hence two methods:
 validate.py compares them on real data and tells you which one works better.
 """
 import datetime as dt
+import functools
+import json
+import pathlib
 import statistics as st
 from collections import Counter, defaultdict
 from bisect import bisect_left, bisect_right
 from itertools import groupby
 
+CATALOG_DIR = pathlib.Path(__file__).resolve().parents[1] / "web"  # see scripts/build_maps.py
+
 # Weight of a node by enchantment. A .0 is worth little, each level doubles.
-ENC_WEIGHT = {0: 0.25, 1: 1.0, 2: 2.0, 3: 4.0, 4: 8.0}
+# There is no .4: it is not a respawning node but a timed event (locked, with a countdown, at random).
+ENC_WEIGHT = {0: 0.25, 1: 1.0, 2: 2.0, 3: 4.0}
+
+# How many harvested nodes the game's own enchantment table counts for. It is the starting point;
+# with many more harvests than this, your data decide.
+ENC_PRIOR_STRENGTH = 30
+MIN_ENCHANTED_TIER = 4  # T1 to T3 are never enchanted
 
 DEFAULT_METHOD = "robust"
 MIN_CYCLES = 3          # minimum cycles to trust a (resource, tier) group
@@ -39,6 +50,9 @@ CREATURES = ("mammoth",)
 PRIOR_WINDOW = {"mammoth": (7.5, 22.5)}
 # Robust window width by resource: mammoth respawn is variable, not fixed.
 RESOURCE_TOLERANCE = {"mammoth": 0.5}
+# Kinds of mammoth: tier and calf chance per kill, from the game's mobs.xml (base value: the map multiplies
+# it, see "loot" in web/maps.json, and so does Premium). In the game: Mammoth, Ancient Mammoth, Old White's Aspect, Old White.
+MAMMOTHS = {"common": (8, 0.000161), "ancient": (8, 0.002885), "aspect": (6, 0.0), "guardian": (6, 0.364)}
 
 
 def family(resource):
@@ -69,13 +83,16 @@ def quantile(values, q):
 
 # ---------------------------------------------------------------- data
 def load_observations(con, until=None):
-    """Observations sorted by node and time. 'until' (datetime) leaves out anything later."""
+    """Observations sorted by node and time. 'until' (datetime) leaves out anything later.
+    Rare mammoths and .4 resources are left out: they turn up at random, so there is no respawn
+    to learn, and a single .4 would inflate every map that shares its enchantment odds."""
     rows = con.execute(
         """SELECT o.node_id, n.zone, n.label, n.resource, n.tier, z.color,
                   o.ts, o.state, o.enchantment
            FROM observations o
            JOIN nodes n ON n.id = o.node_id
            LEFT JOIN zones z ON z.name = n.zone
+           WHERE COALESCE(n.kind, 'common') = 'common' AND COALESCE(o.enchantment, 0) < 4
            ORDER BY o.node_id, o.ts"""
     ).fetchall()
     if until is not None:
@@ -272,6 +289,50 @@ def expected_enc_by_color(rows):
     global_ = [w for ws in by_color.values() for w in ws]
     default = st.mean(global_) if global_ else 0.5
     return {c: st.mean(ws) for c, ws in by_color.items()}, default
+
+
+@functools.lru_cache(maxsize=1)
+def load_catalog():
+    """Enchantment odds of the game's maps: {"maps": {zone: distribution}, "enchant": {distribution: {tier: [P]}}}."""
+    try:
+        maps = json.loads((CATALOG_DIR / "maps.json").read_text(encoding="utf-8"))
+        enchant = json.loads((CATALOG_DIR / "enchant.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"maps": {}, "enchant": {}}
+    return {"maps": {x["name"]: x["enchant"] for x in maps}, "enchant": enchant}
+
+
+def enc_prior(catalog, zone, tier):
+    """(group, expected weight) according to the game's table, or None if the map is not in the catalog.
+    Maps and tiers with the same odds share the group, so their data add up."""
+    table = catalog["enchant"].get(catalog["maps"].get(zone))
+    if table is None:
+        return None
+    if tier < MIN_ENCHANTED_TIER:
+        return ("plain", "*"), ENC_WEIGHT[0]
+    key = str(tier) if str(tier) in table else "*"
+    return (catalog["maps"][zone], key), sum(p * ENC_WEIGHT[k] for k, p in enumerate(table[key]))
+
+
+def enc_by_prior(rows, catalog):
+    """Harvests per group of enc_prior: {group: [sum of weights, count]}."""
+    out = defaultdict(lambda: [0.0, 0])
+    for r in rows:
+        if r["state"] == "harvested" and r["enchantment"] is not None and family(r["resource"]) == "node":
+            prior = enc_prior(catalog, r["zone"], r["tier"])
+            if prior:
+                out[prior[0]][0] += ENC_WEIGHT[r["enchantment"]]
+                out[prior[0]][1] += 1
+    return out
+
+
+def enc_weight(catalog, harvests, zone, tier):
+    """Expected weight of a full node: the game's table corrected with your harvests. None if unknown map."""
+    prior = enc_prior(catalog, zone, tier)
+    if prior is None:
+        return None
+    total, n = harvests.get(prior[0], (0.0, 0))
+    return (ENC_PRIOR_STRENGTH * prior[1] + total) / (ENC_PRIOR_STRENGTH + n)
 
 
 def enc_distribution(intervals):

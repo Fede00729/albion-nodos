@@ -16,10 +16,15 @@ pytestmark = [pytest.mark.slow,
               pytest.mark.skipif(shutil.which("node") is None, reason="Node is not installed")]
 
 
-@pytest.fixture(scope="module")
-def case(tmp_path_factory):
+REAL_MAPS = ["Roastcorpse Steppe", "Mardale", "Sunfang Dawn", "Steppe Cross"]  # different enchantment odds
+
+
+@pytest.fixture(scope="module", params=["made-up maps", "real maps"])
+def case(request, tmp_path_factory):
     d = tmp_path_factory.mktemp("parity")
     world = sim.World(3)
+    if request.param == "real maps":
+        rename_zones(world, REAL_MAPS)
     con = sim.new_db(d / "p.db")
     world.build(con)
     sim.populate(con, world, 3, 3, strategy="measurement")
@@ -27,15 +32,23 @@ def case(tmp_path_factory):
     hunt_start = sorted({nd.zone for nd in world.nodes if nd.is_mammoth})[0]
     for h in (2, 9, 15):
         world.session(con, "hunt_free", hunt_start, sim.START + dt.timedelta(days=3, hours=h), 60, network=network)
+    # a rare mammoth that both sides must leave out of the respawn, the circuit and the calf rate
+    rare = con.execute("INSERT INTO nodes (zone, label, resource, tier, kind) VALUES (?, 'old', 'mammoth', 6, 'guardian')", (hunt_start,)).lastrowid
+    con.execute("INSERT INTO observations (node_id, ts, state, enchantment, calf) VALUES (?, ?, 'harvested', 0, 1)", (rare, m.iso(sim.START)))
+    # and an old .4 entry, which was a timed event and not the node
+    con.execute("INSERT INTO observations (node_id, ts, state, enchantment) SELECT id, ?, 'harvested', 4 FROM nodes "
+                "WHERE resource != 'mammoth' LIMIT 1", (m.iso(sim.START + dt.timedelta(days=2)),))
+    con.commit()
     rows = m.load_observations(con)
     now = max(m.parse_ts(r["ts"]) for r in rows) + dt.timedelta(minutes=7)
     data = {
         "now": m.iso(now), "start": world.zones[0][0],
         "zones": [dict(r) for r in con.execute("SELECT name, tier, color FROM zones ORDER BY rowid")],
         "connections": [dict(r) for r in con.execute("SELECT * FROM connections ORDER BY rowid")],
-        "nodes": [dict(r) for r in con.execute("SELECT id, zone, label, resource, tier FROM nodes ORDER BY id")],
+        "nodes": [dict(r) for r in con.execute("SELECT id, zone, label, resource, tier, kind FROM nodes ORDER BY id")],
         "obs": [dict(r) for r in con.execute(
             "SELECT node_id, ts, state, enchantment, calf FROM observations ORDER BY id")],
+        "catalog": m.load_catalog(),
         "groups": sorted({(r["resource"], r["tier"]) for r in rows}),
     }
     f = d / "datos.json"
@@ -43,6 +56,28 @@ def case(tmp_path_factory):
     js = json.loads(subprocess.run(["node", str(ROOT / "tests" / "parity.mjs"), str(f)],
                                    capture_output=True, text=True, check=True).stdout)
     return con, data, now, js
+
+
+def rename_zones(world, names):
+    new = dict(zip((z for z, *_ in world.zones), names))
+    rename = lambda z: new.get(z, z)
+    world.zones = [(rename(z), t, c) for z, t, c in world.zones]
+    world.edges = {(rename(a), rename(b)): w for (a, b), w in world.edges.items()}
+    world.neighbors = {rename(z): [rename(x) for x in ns] for z, ns in world.neighbors.items()}
+    world.by_zone = {rename(z): ns for z, ns in world.by_zone.items()}
+    for nd in world.nodes:
+        nd.zone = rename(nd.zone)
+
+
+def test_enchantment_weights(case):
+    con, data, now, js = case
+    ctx = routes.Context(con, now)
+    real = [z for z in ctx.nodes if z in REAL_MAPS]
+    for zone, ns in ctx.nodes.items():
+        for label, *_, w, _ in ns:
+            nid = con.execute("SELECT id FROM nodes WHERE zone = ? AND label = ?", (zone, label)).fetchone()[0]
+            assert js["weights"][str(nid)] == pytest.approx(w)
+    assert not real or len({round(ns[0][-2], 6) for z, ns in ctx.nodes.items() if z in real}) > 1
 
 
 def test_windows_and_competition(case):
@@ -80,5 +115,10 @@ def test_route_and_circuit(case):
 def test_calf_rate(case):
     con, data, now, js = case
     k, c = con.execute("""SELECT COUNT(*), COALESCE(SUM(o.calf), 0) FROM observations o JOIN nodes n
-                          ON n.id = o.node_id WHERE n.resource = 'mammoth' AND o.state = 'harvested'""").fetchone()
+                          ON n.id = o.node_id WHERE n.resource = 'mammoth' AND COALESCE(n.kind, 'common') = 'common'
+                          AND o.state = 'harvested'""").fetchone()
     assert list(m.calf_rate(k, c)) == pytest.approx(js["rate"])
+
+
+def test_same_mammoths(case):
+    assert {k: list(v) for k, v in m.MAMMOTHS.items()} == case[3]["mammoths"]

@@ -24,6 +24,8 @@ DB_PATH = resolve_db_path(os.environ.get("ALBION_DB") or "albion.db")
 GENERATED_MARK = 0x414C4247
 
 RESOURCES = ("wood", "stone", "ore", "fiber", "hide", "mammoth")
+# Kinds of mammoth: only the common one respawns on a schedule; the others turn up at random.
+MAMMOTH_KINDS = ("common", "ancient", "aspect", "guardian")
 COLORS = ("blue", "yellow", "red", "black", "avalon")
 STATES = ("full", "empty", "harvested")
 HUNT_RESULTS = ("seen", "killed", "failed", "died", "stolen")
@@ -55,8 +57,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     label     TEXT NOT NULL,          -- your own nickname: "north-lake", "west-gate-2"
     resource  TEXT NOT NULL CHECK (resource IN {RESOURCES}),
     tier      INTEGER NOT NULL,
-    x         REAL,                   -- optional: approximate minimap position (0-100)
+    x         REAL,                   -- optional: position in the game's map coordinates (y = the game's z)
     y         REAL,
+    kind      TEXT CHECK (kind IN {MAMMOTH_KINDS}),  -- mammoths only; NULL = common
     UNIQUE (zone, label)
 );
 
@@ -122,6 +125,7 @@ CREATE INDEX IF NOT EXISTS ix_hunts_zone_ts ON hunts (zone, ts);
 NEW_COLUMNS = {
     "observations": {"calf": "INTEGER", "minutes": "REAL", "player": "TEXT"},
     "sessions": {"player": "TEXT"},
+    "nodes": {"kind": "TEXT"},
 }
 
 

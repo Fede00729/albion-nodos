@@ -34,6 +34,10 @@ create table if not exists public.zones (
   color     text check (color in ('blue', 'yellow', 'red', 'black', 'avalon')),
   position  bigint generated always as identity
 );
+-- What can appear on the map (3 materials per map, and mammoths only on some). Used by the page's
+-- forms; null = not filled in, so everything is offered.
+alter table public.zones add column if not exists resources text[]
+  check (resources <@ array['wood', 'stone', 'ore', 'fiber', 'hide', 'mammoth']);
 
 create table if not exists public.connections (
   zone_a   text not null references public.zones(name) on update cascade,
@@ -53,6 +57,10 @@ create table if not exists public.nodes (
   created_by  text default public.my_email(),
   unique (zone, label)
 );
+
+-- Kind of mammoth (null = common). Only the common one respawns on a schedule.
+alter table public.nodes add column if not exists kind text
+  check (kind in ('common', 'ancient', 'aspect', 'guardian'));
 
 create table if not exists public.observations (
   id           bigint generated always as identity primary key,
@@ -111,6 +119,10 @@ begin
     execute format('create policy "delete own" on public.%I for delete using (public.is_member() and player = public.my_email())', t);
   end loop;
 end $$;
+-- A spot tapped by mistake: whoever added it can remove it while nobody has logged anything there
+drop policy if exists "delete own unused" on public.nodes;
+create policy "delete own unused" on public.nodes for delete using (public.is_member()
+  and created_by = public.my_email() and not exists (select 1 from public.observations o where o.node_id = nodes.id));
 
 -- ------------------------------------------------------------------ permissions (GRANT)
 -- Since 2026 Supabase does not give automatic access to new tables: it has to be granted here.
@@ -119,6 +131,7 @@ end $$;
 grant usage on schema public to authenticated;
 grant select on public.members to authenticated;
 grant select, insert, update on public.zones, public.connections, public.nodes to authenticated;
+grant delete on public.nodes to authenticated;  -- only the ones the rule above allows
 grant select, insert, update, delete on public.observations, public.sessions to authenticated;
 grant execute on function public.is_member(), public.my_email() to authenticated;
 

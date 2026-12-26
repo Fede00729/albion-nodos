@@ -110,3 +110,32 @@ def test_calf_rate_and_kills_needed():
     assert m.kills_needed(0.01, 0.5) == 69         # 1 - 0.99^69 ≈ 50%
     assert m.kills_needed(0.01, 0.9) == 230
     assert m.kills_needed(0) is None
+
+
+# ---------------------------------------------------------------- enchantment odds of the game
+CATALOG = {"maps": {"Known": "RED"}, "enchant": {"RED": {"5": [0.7, 0.24, 0.05, 0.01], "*": [0.94, 0.05, 0.01, 0.0]}}}
+
+
+def harvest(n, enc, tier=5, zone="Known"):
+    return [row(i, i, "harvested", enc, tier=tier, zone=zone) for i in range(n)]
+
+
+def test_enchantment_starts_from_the_game_table():
+    weight = lambda tier, zone="Known": m.enc_weight(CATALOG, {}, zone, tier)
+    assert weight(5) == pytest.approx(0.7 * 0.25 + 0.24 + 0.05 * 2 + 0.01 * 4)
+    assert weight(6) == pytest.approx(0.94 * 0.25 + 0.05 + 0.01 * 2)
+    assert weight(3) == m.ENC_WEIGHT[0]            # T1 to T3 are never enchanted
+    assert weight(5, "Made up") is None            # falls back to the color average
+
+
+def test_enchantment_moves_towards_your_harvests():
+    start = m.enc_weight(CATALOG, {}, "Known", 5)
+    few, many = (m.enc_weight(CATALOG, m.enc_by_prior(harvest(n, 2), CATALOG), "Known", 5) for n in (5, 3000))
+    assert start < few < many and many == pytest.approx(m.ENC_WEIGHT[2], abs=0.05)
+    # another tier has other odds: those harvests say nothing about it
+    assert m.enc_weight(CATALOG, m.enc_by_prior(harvest(50, 2), CATALOG), "Known", 6) == m.enc_weight(CATALOG, {}, "Known", 6)
+
+
+def test_a_node_seen_full_does_not_count_as_not_enchanted():
+    rows = [row(i, i, "full", None, tier=5, zone="Known") for i in range(50)]
+    assert not m.enc_by_prior(rows, CATALOG)

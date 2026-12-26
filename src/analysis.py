@@ -45,7 +45,7 @@ def report_respawn(rows, method):
     print("\n-- Enchantment on respawn, by zone color --")
     for color, c in sorted(m.enc_distribution(ivs).items()):
         n = sum(c.values())
-        dist = "  ".join(f".{e}: {c[e] / n:.0%}" for e in range(5) if c[e])
+        dist = "  ".join(f".{e}: {c[e] / n:.0%}" for e in m.ENC_WEIGHT if c[e])
         print(f"{color:<9} (n={n})  {dist}")
 
 
@@ -118,6 +118,10 @@ def summarize_mammoths(con):
     kills = con.execute(
         """SELECT o.calf, o.minutes FROM observations o JOIN nodes n ON n.id = o.node_id
            WHERE n.resource = 'mammoth' AND o.state = 'harvested'""").fetchall()
+    by_kind = {k: (n, calves) for k, n, calves in con.execute(
+        """SELECT COALESCE(n.kind, 'common'), COUNT(*), COALESCE(SUM(o.calf), 0)
+           FROM observations o JOIN nodes n ON n.id = o.node_id
+           WHERE n.resource = 'mammoth' AND o.state = 'harvested' GROUP BY 1""")}
     n_kills = len(kills)
     calves = sum(k["calf"] or 0 for k in kills)
     mins = [k["minutes"] for k in kills if k["minutes"] is not None]
@@ -130,7 +134,7 @@ def summarize_mammoths(con):
                WHERE n.resource = 'mammoth' AND o.state = 'harvested' AND o.ts BETWEEN ? AND ?
                  AND o.player IS ?""",
             (s["started_at"], s["ended_at"], s["player"])).fetchone()[0]
-    return dict(kills=n_kills, calves=calves, rate=m.calf_rate(n_kills, calves),
+    return dict(kills=n_kills, calves=calves, by_kind=by_kind, rate=m.calf_rate(*by_kind.get("common", (0, 0))),
                 minutes_per_kill=st.mean(mins) if mins else None,
                 kills_per_h=session_kills / hours if hours else None, hours=hours)
 
@@ -139,7 +143,7 @@ def report_mammoths(con, rows, method, now=None):
     now = now or m.utc_now()
     mam = [r for r in rows if r["resource"] == "mammoth"]
     print("\n== Mammoths ==")
-    if not mam:
+    if not con.execute("SELECT 1 FROM nodes WHERE resource = 'mammoth'").fetchone():
         print("No mammoth spots on record (python src/record.py mammoth <zone> <spot> killed|alive|absent).")
         return
     res = m.summarize_respawn(m.respawn_intervals(rows))
@@ -157,11 +161,15 @@ def report_mammoths(con, rows, method, now=None):
     r = summarize_mammoths(con)
     print(f"\nMammoths killed: {r['kills']}   calves: {r['calves']}"
           + (f"   average fight: {r['minutes_per_kill']:.1f} min" if r["minutes_per_kill"] else ""))
+    for kind, (tier, chance) in m.MAMMOTHS.items():
+        n, calves = r["by_kind"].get(kind, (0, 0))
+        print(f"  {kind:<10}T{tier}  killed {n:>4}   calves {calves:>3}   game files: {chance:.3%} per kill, before the map bonus")
     if r["rate"]:
         p, lo, hi = r["rate"]
-        print(f"Calf rate: {p:.2%} per mammoth (95% CI: {lo:.2%} to {hi:.2%})")
-        if r["calves"] == 0:
-            print(f"  No calves yet: after {r['kills']} kills, the only sure thing is that the rate "
+        n_common, calves = r["by_kind"]["common"]
+        print(f"Calf rate, common T8: {p:.2%} per mammoth (95% CI: {lo:.2%} to {hi:.2%})")
+        if calves == 0:
+            print(f"  No calves yet: after {n_common} kills, the only sure thing is that the rate "
                   f"is below ~{hi:.1%}. Keep adding data.")
         else:
             for prob in (0.5, 0.9):

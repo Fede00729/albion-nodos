@@ -27,8 +27,8 @@ def load_export(data, dest, player=None):
                     [(z["name"], z.get("tier"), z.get("color")) for z in data["zones"]])
     con.executemany("INSERT OR REPLACE INTO connections (zone_a, zone_b, minutes) VALUES (?, ?, ?)",
                     [(c["zone_a"], c["zone_b"], c["minutes"]) for c in data["connections"]])
-    con.executemany("INSERT INTO nodes (id, zone, label, resource, tier, x, y) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [(n["id"], n["zone"], n["label"], n["resource"], n["tier"], n.get("x"), n.get("y"))
+    con.executemany("INSERT INTO nodes (id, zone, label, resource, tier, x, y, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(n["id"], n["zone"], n["label"], n["resource"], n["tier"], n.get("x"), n.get("y"), n.get("kind"))
                      for n in data["nodes"]])
     obs = [o for o in data["obs"] if not player or (o.get("player") or "").lower() == player.lower()]
     con.executemany(

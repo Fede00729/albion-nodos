@@ -41,7 +41,8 @@ def sessions_with_metrics(con):
             continue
         rows = con.execute(
             """SELECT o.enchantment, n.resource FROM observations o JOIN nodes n ON n.id = o.node_id
-               WHERE o.state = 'harvested' AND o.ts >= ? AND o.ts <= ? AND o.player IS ?""",
+               WHERE o.state = 'harvested' AND o.ts >= ? AND o.ts <= ? AND o.player IS ?
+                 AND COALESCE(o.enchantment, 0) < 4""",
             (s["started_at"], s["ended_at"], s["player"])).fetchall()
         if s["strategy"].startswith("hunt"):
             encs = [0 for r in rows if r["resource"] == "mammoth"]

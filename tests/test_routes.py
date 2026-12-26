@@ -1,5 +1,6 @@
 import datetime as dt
 
+import model as m
 import routes
 from conftest import T0, populate
 
@@ -76,6 +77,33 @@ def test_gathering_ignores_mammoths_and_hunt_ignores_nodes(con):
     hunt = routes.Context(con, T0 + dt.timedelta(minutes=60), mode="hunt")
     assert "B" not in rec.nodes and "A" in rec.nodes
     assert set(hunt.nodes) == {"B", "C"}
+
+
+def test_rare_mammoths_change_neither_the_circuit_nor_the_respawn(con):
+    # Old White turns up at random: if it counted, the model would learn a respawn that does not exist
+    mammoths(con)
+    now = T0 + dt.timedelta(minutes=60)
+
+    def result():
+        c = routes.circuit(con, "A", 60, now=now)
+        return c["zones"], c["kills_per_h"], len(m.load_observations(con))
+    before = result()
+    con.execute("INSERT INTO nodes (zone, label, resource, tier, kind) VALUES ('D', 'old', 'mammoth', 6, 'guardian')")
+    con.execute("INSERT INTO observations (node_id, ts, state, calf) SELECT id, ?, 'harvested', 1 FROM nodes "
+                "WHERE label = 'old'", (m.iso(T0),))
+    assert before == result() and before[0]
+    assert routes.current_calf_rate(con) is None  # its calf says nothing about the common mammoth
+
+
+def test_a_4_is_ignored(con):
+    # .4 resources are timed events: counting one as a harvest inflated the node and its whole color
+    populate(con, ZONES, CONNECTIONS, [("B", "b", "wood", 6), ("C", "c", "wood", 6)],
+             [("b", 0, "harvested", 0), ("c", 0, "harvested", 1)])
+    now = T0 + dt.timedelta(minutes=60)
+    before = [routes.Context(con, now).value(z, 0) for z in "BC"]
+    con.execute("INSERT INTO observations (node_id, ts, state, enchantment) SELECT id, ?, 'harvested', 4 FROM nodes "
+                "WHERE label = 'b'", (m.iso(T0 + dt.timedelta(minutes=30)),))
+    assert [routes.Context(con, now).value(z, 0) for z in "BC"] == before
 
 
 def test_hunt_circuit(con):

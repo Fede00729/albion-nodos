@@ -7,7 +7,8 @@
 How it decides:
   1. For each known node, compute P(full) at the moment you would arrive
      (nodes keep respawning while you travel).
-  2. Node value = P(full) × expected enchantment weight for the zone color.
+  2. Node value = P(full) × expected enchantment weight: the game's odds for that map and tier,
+     corrected with your harvests (for a map outside the catalog, the average of its color).
      Zone value = sum of its nodes. Zones without data get an "exploration" value (the average
      of the known zones of that color), so you gradually discover them too.
   3. Time in a zone = ZONE_BASE_MINUTES + MINUTES_PER_NODE × expected full nodes.
@@ -74,22 +75,26 @@ def shortest_path(next_hop, a, b):
 class Context:
     """Everything needed to value zones at a given instant."""
 
-    def __init__(self, con, now, method=m.DEFAULT_METHOD, mode="gathering"):
+    def __init__(self, con, now, method=m.DEFAULT_METHOD, mode="gathering", catalog=None):
         self.now, self.mode = now, mode
         wanted = "creature" if mode == "hunt" else "node"
         rows = m.load_observations(con, until=now)
         self.summary = m.summarize_respawn(m.respawn_intervals(rows))
         self.w_color, self.w_default = m.expected_enc_by_color(rows)
+        catalog = catalog or m.load_catalog()
+        harvests = m.enc_by_prior(rows, catalog)
         self.pmax = m.p_max_by_color(rows, self.summary, method)
         self.color = {r["name"]: r["color"] for r in con.execute("SELECT name, color FROM zones")}
         obs = m.by_node(rows)
         self.nodes = defaultdict(list)  # zone -> [(label, state, window, w, p_max)]
-        for n in con.execute("SELECT id, zone, label, resource, tier FROM nodes"):
+        for n in con.execute("SELECT id, zone, label, resource, tier FROM nodes "
+                             "WHERE COALESCE(kind, 'common') = 'common'"):  # rare mammoths have no schedule
             if m.family(n["resource"]) != wanted:
                 continue
             window, _ = m.estimate(self.summary, n["resource"], n["tier"], method)
             color = self.color.get(n["zone"]) or "?"
-            w = 1.0 if mode == "hunt" else self.w_color.get(color, self.w_default)
+            known = m.enc_weight(catalog, harvests, n["zone"], n["tier"])
+            w = 1.0 if mode == "hunt" else known if known is not None else self.w_color.get(color, self.w_default)
             self.nodes[n["zone"]].append((n["label"], m.current_state(obs.get(n["id"], [])),
                                           window, w, m.pmax_for(self.pmax, n["resource"], color)))
         # exploration value by color: what a known zone of that color yields on average
@@ -294,7 +299,8 @@ def print_plan(plan, start, budget, round_trip):
 def current_calf_rate(con):
     kills, calves = con.execute(
         """SELECT COUNT(*), COALESCE(SUM(o.calf), 0) FROM observations o JOIN nodes n ON n.id = o.node_id
-           WHERE n.resource = 'mammoth' AND o.state = 'harvested'""").fetchone()
+           WHERE n.resource = 'mammoth' AND COALESCE(n.kind, 'common') = 'common'
+             AND o.state = 'harvested'""").fetchone()
     r = m.calf_rate(kills, calves)
     return r[0] if r and r[0] > 0 else None
 

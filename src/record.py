@@ -20,6 +20,7 @@ import datetime as dt
 import sys
 
 from db import COLORS, STATES, STRATEGIES, RESOURCES, HUNT_RESULTS, connect
+from model import MAMMOTHS
 
 
 def ts_utc(minutes_ago=0):
@@ -98,9 +99,9 @@ def cmd_mammoth(con, a):
     else:
         ensure_zone(con, a.zone)
         node_id = con.execute(
-            "INSERT INTO nodes (zone, label, resource, tier) VALUES (?, ?, 'mammoth', ?)",
-            (a.zone, a.spot, a.tier)).lastrowid
-        print(f"New mammoth spot: {a.zone} / {a.spot} (T{a.tier})")
+            "INSERT INTO nodes (zone, label, resource, tier, kind) VALUES (?, ?, 'mammoth', ?, ?)",
+            (a.zone, a.spot, MAMMOTHS[a.kind][0], a.kind)).lastrowid
+        print(f"New mammoth spot: {a.zone} / {a.spot} ({a.kind}, T{MAMMOTHS[a.kind][0]})")
     if a.calf and a.state != "killed":
         sys.exit("--calf only makes sense with 'killed'.")
     state = MAMMOTH_STATE[a.state]
@@ -186,7 +187,7 @@ def parser():
     o.add_argument("state", choices=STATES)
     o.add_argument("--resource", choices=RESOURCES, help="only the first time you log the node")
     o.add_argument("--tier", type=int, help="only the first time you log the node")
-    o.add_argument("--enc", type=int, default=0, choices=range(5), help="enchantment 0-4")
+    o.add_argument("--enc", type=int, default=0, choices=range(4), help="enchantment 0-3 (.4 are timed events, not nodes: do not log them)")
     o.add_argument("--ago", type=float, default=0, help="minutes ago (if you log late)")
     o.add_argument("--x", type=float)
     o.add_argument("--y", type=float)
@@ -197,7 +198,7 @@ def parser():
     k.add_argument("creature")
     k.add_argument("tier", type=int)
     k.add_argument("result", choices=HUNT_RESULTS)
-    k.add_argument("--enc", type=int, default=0, choices=range(5))
+    k.add_argument("--enc", type=int, default=0, choices=range(4))
     k.add_argument("--minutes", type=float)
     k.add_argument("--hides", type=int)
     k.add_argument("--gear")
@@ -218,8 +219,9 @@ def parser():
     mm.add_argument("state", choices=tuple(MAMMOTH_STATE))
     mm.add_argument("--calf", action="store_true", help="it dropped a calf")
     mm.add_argument("--minutes", type=float, help="fight length")
-    mm.add_argument("--tier", type=int, default=8, help="only the first time (default 8)")
-    mm.add_argument("--enc", type=int, default=0, choices=range(5))
+    mm.add_argument("--kind", choices=tuple(MAMMOTHS), default="common", help="only the first time: common and "
+                    "ancient are T8; aspect (Old White's Aspect) and guardian (Old White) are T6")
+    mm.add_argument("--enc", type=int, default=0, choices=range(4))
     mm.add_argument("--ago", type=float, default=0)
     mm.add_argument("--note")
 

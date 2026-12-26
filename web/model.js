@@ -3,7 +3,9 @@
 // If you change something here, change it in Python too (and vice versa).
 // Error messages may reach the page, so they are in Spanish.
 
-export const ENC_WEIGHT = { 0: 0.25, 1: 1.0, 2: 2.0, 3: 4.0, 4: 8.0 };
+export const ENC_WEIGHT = { 0: 0.25, 1: 1.0, 2: 2.0, 3: 4.0 }; // no .4: it is a timed event, not a respawning node
+export const ENC_PRIOR_STRENGTH = 30;
+export const MIN_ENCHANTED_TIER = 4;
 export const DEFAULT_METHOD = "robust";
 export const MIN_CYCLES = 3;
 export const TOLERANCE = 0.10;
@@ -14,6 +16,10 @@ export const MAX_INFORMATIVE_CYCLE = 120;
 export const CREATURES = ["mammoth"];
 export const PRIOR_WINDOW = { mammoth: [7.5, 22.5] };
 export const RESOURCE_TOLERANCE = { mammoth: 0.5 };
+/** Kinds of mammoth: [tier, calf chance per kill according to the game files]. */
+export const MAMMOTHS = { common: [8, 0.000161], ancient: [8, 0.002885], aspect: [6, 0], guardian: [6, 0.364] };
+/** Only the common mammoth respawns on a schedule; the others turn up at random. */
+export const isRare = (node) => (node.kind ?? "common") !== "common";
 
 export const ZONE_BASE_MINUTES = 3.0;
 export const MINUTES_PER_NODE = 1.5;
@@ -182,6 +188,32 @@ export function expectedEncByColor(rows) {
   return [new Map([...by].map(([c, ws]) => [c, mean(ws)])), all.length ? mean(all) : 0.5];
 }
 
+/** catalog: {maps: Map(zone -> distribution), enchant: {distribution: {tier: [P]}}}. See model.py. */
+export function encPrior(catalog, zone, tier) {
+  const name = catalog?.maps.get(zone), table = catalog?.enchant[name];
+  if (!table) return null;
+  if (tier < MIN_ENCHANTED_TIER) return ["plain|*", ENC_WEIGHT[0]];
+  const key = String(tier) in table ? String(tier) : "*";
+  return [`${name}|${key}`, table[key].reduce((s, p, k) => s + p * ENC_WEIGHT[k], 0)];
+}
+export function encByPrior(rows, catalog) {
+  const out = new Map();
+  for (const r of rows) {
+    if (r.state !== "harvested" || r.enchantment == null || family(r.resource) !== "node") continue;
+    const prior = encPrior(catalog, r.zone, r.tier);
+    if (!prior) continue;
+    const g = out.get(prior[0]) ?? [0, 0];
+    out.set(prior[0], [g[0] + ENC_WEIGHT[r.enchantment], g[1] + 1]);
+  }
+  return out;
+}
+export function encWeight(catalog, harvests, zone, tier) {
+  const prior = encPrior(catalog, zone, tier);
+  if (!prior) return null;
+  const [total, n] = harvests.get(prior[0]) ?? [0, 0];
+  return (ENC_PRIOR_STRENGTH * prior[1] + total) / (ENC_PRIOR_STRENGTH + n);
+}
+
 export function calfRate(kills, calves, z = 1.96) {
   if (kills === 0) return null;
   const p = calves / kills, den = 1 + (z * z) / kills;
@@ -225,12 +257,13 @@ export function shortestPath(nextHop, a, b) {
 }
 
 // ------------------------------------------------------------ context and search
-/** data: {zones, connections, nodes: [{id, zone, label, resource, tier}], obs: [{node_id, ts, state, enchantment, ...}]}
+/** data: {zones, connections, nodes: [{id, zone, label, resource, tier}], obs: [{node_id, ts, state, enchantment, ...}],
+ *         catalog: see encPrior (optional)}
  *  'obs' comes raw: resource, tier, color and zone are filled in from nodes and zones. */
 export function enrich(data) {
   const node = new Map(data.nodes.map((n) => [n.id, n]));
   const color = new Map(data.zones.map((z) => [z.name, z.color]));
-  return sortRows(data.obs.filter((o) => node.has(o.node_id)).map((o) => {
+  return sortRows(data.obs.filter((o) => node.has(o.node_id) && !isRare(node.get(o.node_id)) && (o.enchantment ?? 0) < 4).map((o) => {
     const n = node.get(o.node_id);
     return { ...o, zone: n.zone, label: n.label, resource: n.resource, tier: n.tier, color: color.get(n.zone) ?? null };
   }));
@@ -246,15 +279,16 @@ export class Context {
     [this.wColor, this.wDefault] = expectedEncByColor(rows);
     this.pmax = pMaxByColor(rows, this.summary, method);
     this.color = new Map(data.zones.map((z) => [z.name, z.color]));
+    const harvests = encByPrior(rows, data.catalog);
     const obs = byNode(rows);
     this.nodes = new Map();
     for (const n of [...data.nodes].sort((a, b) => a.id - b.id)) {
-      if (family(n.resource) !== wanted) continue;
+      if (family(n.resource) !== wanted || isRare(n)) continue;
       const [window, source] = estimate(this.summary, n.resource, n.tier, method);
       const c = this.color.get(n.zone) || "?";
-      const w = mode === "hunt" ? 1.0 : (this.wColor.get(c) ?? this.wDefault);
+      const w = mode === "hunt" ? 1.0 : (encWeight(data.catalog, harvests, n.zone, n.tier) ?? this.wColor.get(c) ?? this.wDefault);
       if (!this.nodes.has(n.zone)) this.nodes.set(n.zone, []);
-      this.nodes.get(n.zone).push({ id: n.id, label: n.label, resource: n.resource, tier: n.tier,
+      this.nodes.get(n.zone).push({ id: n.id, label: n.label, zone: n.zone, resource: n.resource, tier: n.tier, x: n.x ?? null, y: n.y ?? null,
         state: currentState(obs.get(n.id) || []), window, source, w, pm: pmaxFor(this.pmax, n.resource, c) });
     }
     const byColor = new Map();

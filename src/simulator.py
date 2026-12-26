@@ -25,10 +25,10 @@ START = dt.datetime(2026, 1, 5, tzinfo=UTC)
 # ---- parameters of the fictional world
 TIER_RESPAWN = {4: 20, 5: 25, 6: 30, 7: 35, 8: 40}    # real minutes (truth)
 JITTER = 0.10                                         # ±10% per respawn
-ENC_PROBS = {                                         # P(.0) .. P(.4) by color
-    "yellow": [0.60, 0.30, 0.08, 0.02, 0.00],
-    "red":     [0.50, 0.30, 0.12, 0.06, 0.02],
-    "black":    [0.30, 0.30, 0.20, 0.13, 0.07],
+ENC_PROBS = {                                         # P(.0) .. P(.3) by color
+    "yellow": [0.60, 0.30, 0.08, 0.02],
+    "red":     [0.50, 0.30, 0.12, 0.08],
+    "black":    [0.30, 0.30, 0.20, 0.20],
 }
 TIER_COLOR = {"yellow": 5, "red": 6, "black": 7}
 RIVAL_MINUTES = {"yellow": 25, "red": 50, "black": 90}  # average minutes until someone else harvests it
@@ -94,7 +94,7 @@ class World:
         self.edges[(a, b)] = self.edges[(b, a)] = w
 
     def draw_enc(self, color):
-        return self.rng.choices(range(5), ENC_PROBS[color])[0]
+        return self.rng.choices(range(4), ENC_PROBS[color])[0]
 
     def respawn(self, node):
         if node.is_mammoth:
